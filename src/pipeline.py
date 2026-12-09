@@ -16,9 +16,16 @@ from rich.table import Table
 
 from schemas import DocumentExtractionBundle
 from src.annotate_pdf import generate_annotated_audit_pdf
+from src.audit_framework import (
+    AuditIssue,
+    WorkbookAuditReport,
+    audit_and_fix_bundle,
+    enforce_bundle_gate,
+    publish_validated_workbook,
+)
 from src.client import ReductoPipelineClient, extract_document_bundle
 from src.config import PipelineConfig, load_config
-from src.excel_writer import write_issuer_workbook, write_master_comp_workbook
+from src.excel_writer import build_issuer_workbook, build_master_comp_workbook
 from src.validate import BundleValidationReport, validate_bundle
 
 console = Console()
@@ -45,8 +52,16 @@ def run_pipeline(
     use_cache: bool = True,
     offline_fixtures: bool = False,
     save_fixtures: bool = True,
+    strict: bool = False,
 ) -> tuple[list[DocumentExtractionBundle], dict[str, BundleValidationReport], list[Path]]:
-    """Run the full pipeline across configured portfolio filings and emit all deliverables."""
+    """Run the full pipeline across configured portfolio filings and emit all deliverables.
+
+    Enforces two validation gates before writing deliverables to `out/`:
+      - Gate 1 (Pre-Render): `audit_and_fix_bundle(..., pdf_path=...)` + `validate_bundle(...)` +
+        `enforce_bundle_gate(...)` — blocks PDF/Excel rendering and quarantines bundle on FAIL or open ERROR.
+      - Gate 2 (Pre-Publish): builds each `openpyxl.Workbook` in memory, runs full formula/bounds/logic/PDF
+        audit, and atomically publishes to `out/*.xlsx` (or diverts to `out/quarantine/` on failure).
+    """
     pdf_specs = [
         ("amzn", config.amzn_pdf_path),
         ("aapl", config.aapl_pdf_path),
@@ -54,6 +69,8 @@ def run_pipeline(
 
     bundles: list[DocumentExtractionBundle] = []
     reports: dict[str, BundleValidationReport] = {}
+    bundle_audit_log: dict[str, list[AuditIssue]] = {}
+    wb_audit_reports: list[WorkbookAuditReport] = []
     generated_files: list[Path] = []
 
     client: ReductoPipelineClient | None = None
@@ -81,19 +98,32 @@ def run_pipeline(
                     encoding="utf-8",
                 )
 
+        # Gate 1: Pre-render bundle + source-PDF validation, citation-page/bbox healing, & accounting tie-out
+        bundle, bundle_issues = audit_and_fix_bundle(bundle, fix=True, pdf_path=pdf_path)
         tkr = bundle.classification.ticker.upper()
         report = validate_bundle(bundle)
+        enforce_bundle_gate(bundle, bundle_issues, report, out_dir=config.out_dir, strict=strict)
+
         bundles.append(bundle)
         reports[tkr] = report
+        bundle_audit_log[tkr] = bundle_issues
 
-        # 1. Visual Audit PDF
+        # 1. Visual Audit PDF (now reflects Gate 1 re-anchored citation pages & bboxes)
         audited_pdf_path = config.out_dir / f"{tkr}_Audited.pdf"
         box_stats = generate_annotated_audit_pdf(pdf_path, bundle, audited_pdf_path)
         generated_files.append(audited_pdf_path)
 
-        # 2. Single-Issuer Institutional Excel Workbook
+        # 2. Single-Issuer Institutional Excel Workbook (Gate 2: in-memory audit -> atomic publish or quarantine)
         wb_path = config.out_dir / _workbook_filename_for_bundle(bundle)
-        write_issuer_workbook(bundle, report, wb_path)
+        issuer_wb = build_issuer_workbook(bundle, report)
+        wb_rep = publish_validated_workbook(
+            issuer_wb,
+            wb_path,
+            fix=True,
+            strict=strict,
+            source_dir=pdf_path.parent,
+        )
+        wb_audit_reports.append(wb_rep)
         generated_files.append(wb_path)
 
         counts = report.counts_by_status()
@@ -101,15 +131,42 @@ def run_pipeline(
             f"[bold green]✓[/bold green] [bold]{tkr}[/bold] ({bundle.classification.primary_quarter_label}) | "
             f"Checks: PASS={counts['PASS']} DERIVED={counts['DERIVED']} "
             f"EXPLAINED={counts['EXPLAINED_VARIANCE']} FAIL={counts['FAIL']} | "
+            f"BundleFixes={sum(1 for i in bundle_issues if i.auto_fixed)} | "
             f"PDF Highlights={box_stats['total']} -> [cyan]{wb_path.name}[/cyan]"
         )
 
-    # 3. Master Multi-Issuer Comparable Workbook
+    # 3. Master Multi-Issuer Comparable Workbook (Gate 2: in-memory audit -> atomic publish or quarantine)
     master_path = config.out_dir / "LP_Portfolio_Comp_Master.xlsx"
-    write_master_comp_workbook(bundles, reports, master_path)
+    master_wb = build_master_comp_workbook(bundles, reports)
+    master_rep = publish_validated_workbook(
+        master_wb,
+        master_path,
+        fix=True,
+        strict=strict,
+        source_dir=config.amzn_pdf_path.parent,
+    )
+    wb_audit_reports.append(master_rep)
     generated_files.append(master_path)
 
-    # 4. Structured Validation Report JSON
+    # 4. Structured Pre-Render Bundle & Pre-Publish Workbook Audit Reports
+    bundle_audit_json_path = config.out_dir / "bundle_audit_report.json"
+    bundle_audit_json_path.write_text(
+        json.dumps(
+            {t: [i.model_dump(mode="json") for i in iss] for t, iss in bundle_audit_log.items()},
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    generated_files.append(bundle_audit_json_path)
+
+    wb_audit_json_path = config.out_dir / "workbook_audit_report.json"
+    wb_audit_json_path.write_text(
+        json.dumps([r.model_dump(mode="json") for r in wb_audit_reports], indent=2),
+        encoding="utf-8",
+    )
+    generated_files.append(wb_audit_json_path)
+
+    # 5. Structured Accounting Validation Report JSON
     val_json_path = config.out_dir / "validation_report.json"
     val_payload = {
         ticker: rep.model_dump(mode="json") for ticker, rep in reports.items()
@@ -167,6 +224,11 @@ def main() -> None:
         action="store_true",
         help="Build audit PDFs and Excel workbooks offline from tests/fixtures/*.json without API calls.",
     )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail Gate 1 and Gate 2 on advisory WARNINGs as well as accounting FAILs and open ERRORs.",
+    )
     args = parser.parse_args()
 
     cfg = load_config(require_api_key=not args.offline_fixtures)
@@ -174,6 +236,7 @@ def main() -> None:
         cfg,
         use_cache=not args.no_cache,
         offline_fixtures=args.offline_fixtures,
+        strict=args.strict,
     )
     total_fails = sum(r.fail_count for r in reports.values())
     if total_fails > 0:

@@ -459,7 +459,7 @@ def validate_bundle(bundle: DocumentExtractionBundle) -> BundleValidationReport:
             lhs=cat_sum,
             rhs=tot_rev_q,
             pass_explanation=(
-                f"3-way revenue tie-out confirmed: all {len(seg.disaggregated_revenue_categories)} disaggregated "
+                f"All {len(seg.disaggregated_revenue_categories)} disaggregated "
                 f"categories sum to ${cat_sum:,.0f}M == consolidated net sales (${tot_rev_q:,.0f}M)."
                 if cat_sum is not None and tot_rev_q is not None
                 else ""

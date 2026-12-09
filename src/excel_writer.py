@@ -2546,12 +2546,11 @@ def _populate_notes_sheet(
     _auto_fit_columns(ws, min_width=14, max_width=58)
 
 
-def write_issuer_workbook(
+def build_issuer_workbook(
     bundle: DocumentExtractionBundle,
     report: BundleValidationReport,
-    output_path: Path,
-) -> Path:
-    """Write a single-issuer institutional 5-tab workbook."""
+) -> Workbook:
+    """Build an in-memory single-issuer institutional 5-tab `openpyxl.Workbook`."""
     wb = Workbook()
     default_ws = wb.active
     assert default_ws is not None
@@ -2571,17 +2570,26 @@ def write_issuer_workbook(
     _populate_notes_sheet(ws_notes, bundles, reports, is_master=False)
 
     assert tuple(wb.sheetnames) == REQUIRED_SHEETS
+    return wb
+
+
+def write_issuer_workbook(
+    bundle: DocumentExtractionBundle,
+    report: BundleValidationReport,
+    output_path: Path,
+) -> Path:
+    """Write a single-issuer institutional 5-tab workbook directly to `output_path`."""
+    wb = build_issuer_workbook(bundle, report)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(output_path)
     return output_path
 
 
-def write_master_comp_workbook(
+def build_master_comp_workbook(
     bundles: list[DocumentExtractionBundle],
     reports: dict[str, BundleValidationReport],
-    output_path: Path,
-) -> Path:
-    """Write the unified LP Portfolio Multi-Issuer Comparable Master workbook."""
+) -> Workbook:
+    """Build an in-memory unified LP Portfolio Multi-Issuer Comparable Master `openpyxl.Workbook`."""
     wb = Workbook()
     default_ws = wb.active
     assert default_ws is not None
@@ -2598,6 +2606,16 @@ def write_master_comp_workbook(
     _populate_notes_sheet(ws_notes, bundles, reports, is_master=True)
 
     assert tuple(wb.sheetnames) == REQUIRED_SHEETS
+    return wb
+
+
+def write_master_comp_workbook(
+    bundles: list[DocumentExtractionBundle],
+    reports: dict[str, BundleValidationReport],
+    output_path: Path,
+) -> Path:
+    """Write the unified LP Portfolio Multi-Issuer Comparable Master workbook directly to `output_path`."""
+    wb = build_master_comp_workbook(bundles, reports)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(output_path)
     return output_path
