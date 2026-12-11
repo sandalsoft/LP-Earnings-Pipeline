@@ -62,36 +62,38 @@ flowchart LR
     Parse -->|"jobid://{job_id}"| Pass2["Cited Extract Pass 2\nSegments + Cash Flow & Liquidity"]
     Pass1 --> Unwrap["Pydantic v2 Unwrapper\nCitedNumber / CitedText + BBox"]
     Pass2 --> Unwrap
-    Unwrap --> Validate["4-State Decimal Validator\n24 Accounting Tie-Outs"]
+    Unwrap --> Validate["4-State Decimal Validator\n35 Accounting Tie-Outs"]
     Validate --> AuditPDF["PyMuPDF Visual Audit PDFs\nGreen / Amber / Blue BBoxes"]
     Validate --> Excel["Institutional Excel Writer\nAMZN, AAPL & Master Comp .xlsx"]
 ```
 
 ---
 
-## 4. Deterministic 24-Check Accounting Reconciliation Summary
+## 4. Deterministic 35-Check Accounting Reconciliation Summary
 
-All **24 deterministic `Decimal` checks** resolve cleanly with **`0 FAIL`** (`out/validation_report.json`):
+All **35 deterministic `Decimal` checks** (`19` Amazon + `16` Apple) resolve cleanly with **`0 FAIL`** (`out/validation_report.json`):
 
 | Issuer | `PASS` | `DERIVED` | `EXPLAINED_VARIANCE` | `FAIL` | Key Reconciled GAAP Variances & Highlights |
 |---|---:|---:|---:|---:|---|
-| **Amazon (`AMZN`)** | **9** | **1** | **2** | **0** | 3-way `$187,792M` Q4 revenue tie-out (P&L, 3 Segments, 7 Supplemental Categories); 6-line OpEx sum `$166,589M`; TTM FCF `$115,877M - ($82,999M - $5,341M) = $38,219M`; Derived Q4 FCF `$19,584M`; ASC 230 Restricted Cash bridge (`$82,312M` CFS vs. `$78,779M` BS = `$3,533M`); Headline `$187.8B` vs. `$187,792M` (`$8M` rounding). |
-| **Apple (`AAPL`)** | **8** | **1** | **3** | **0** | 3-way `$85,777M` Q3 revenue tie-out (P&L, 5 Geographic Segments, 5 Product Categories); Gross Margin `$39,678M` (matches MD&A Products `$21,761M` + Services `$17,917M`); Diluted EPS `$1.40` & Note 10 share bridge (`15,287,521k + 60,654k = 15,348,175k`); Note 11 Segment OpInc bridge (`$35,095M - $8,006M R&D - $1,737M Corp = $25,352M`); Note 4 fn 2 / Note 6 `$14,100M` EU State Aid restricted escrow (`$153,041M` gross -> `~$138,941M` unrestricted); ASC 230 Restricted Cash (`$1,070M`); Derived 9M FCF `$84,904M` (3M cash flows omitted). |
+| **Amazon (`AMZN`)** | **16** | **1** | **2** | **0** | 3-way `$187,792M` Q4 revenue tie-out (P&L, 3 Segments, 7 Supplemental Categories) + FY revenue/segment tie-outs; 6-line OpEx sum `$166,589M`; Net Income bridges (Q4 & FY); Balance Sheet identity; TTM & prior-year FCF identities + FCF variants 2 & 3; Derived Q4 FCF `$19,584M`; ASC 230 Restricted Cash bridge (`$82,312M` CFS vs. `$78,779M` BS = `$3,533M`); Headline `$187.8B` vs. `$187,792M` (`$8M` rounding). |
+| **Apple (`AAPL`)** | **11** | **1** | **4** | **0** | 3-way `$85,777M` Q3 revenue tie-out (P&L, 5 Geographic Segments, 5 Product Categories) + 9M segment sales tie-out; Gross Margin `$39,678M` (matches MD&A Products `$21,761M` + Services `$17,917M`); Diluted EPS `$1.40` & Note 10 share bridge (`15,287,521k + 60,654k = 15,348,175k`); Net Income bridges (Q3 & 9M); Balance Sheet & Term Debt footnote tie-outs; Note 11 Segment OpInc bridges (both Q3 `-$8,006M` R&D / `-$1,737M` Corp and 9M cumulative); Note 4 fn 2 / Note 6 `$14,100M` EU State Aid restricted escrow (`$153,041M` gross -> `~$138,941M` unrestricted); ASC 230 Restricted Cash (`$1,070M`); Derived 9M FCF `$84,904M` (3M cash flows omitted). |
 
 ---
 
 ## 5. Measured 4-Way Benchmark & Credit Spend (`out/benchmark_results.md`)
 
+*(Benchmark runs scored on the 24-check baseline prior to expanding the validator to 35 checks.)*
+
 | Model Tier | Accounting Checks Passed | AMZN | AAPL | Cold Latency (s) | Credits Used | Implied List Cost ($/Filing Avg) |
 |---|---:|---:|---:|---:|---:|---:|
-| **Tier 0:** Naive PDF Text (`PyMuPDF` `get_text`) | **4 / 24** | 3/12 | 1/12 | `0.10s` | `0.00` | `$0.000` |
+| **Tier 0:** Naive PDF Text (`PyMuPDF` `get_text`) | **4 / 24** | 3/12 | 1/12 | `0.11s` | `0.00` | `$0.000` |
 | **Tier 1:** Reducto `r-1-mini` + Standard Extract | **24 / 24** | 12/12 | 12/12 | `87.39s` | `177.10` | `$0.430` (`$0.86` / 41 pp.) |
 | **Tier 2:** Reducto `r-1` + Standard Extract *(Prod)* | **24 / 24** | 12/12 | 12/12 | `86.26s` | `214.00` | `$0.410` (`$0.82` / 41 pp.) |
 | **Tier 3:** Reducto `r-1` + `deep_extract=True` *(Dense pp.)* | **24 / 24** | 12/12 | 12/12 | `166.60s` | `24.00`* | `$0.820` (`$1.64` / 41 pp.) |
 
 *\*Tier 3 ran `deep_extract=True` targeted to the 6 densest multi-period/footnote pages (Amazon pp. 10–12 & Apple pp. 10–11, 15 = `24.0` credits) and confirmed 100% parity with Standard Extract, proving Tier 2 (`r-1` + Standard Extract) delivers full accuracy at half the per-page list cost and ~2x faster latency.*
 
-- **Total Project Credit Spend (All Development + Production + Benchmark Runs):** **`432.1` credits** out of `15,000` (`< 2.9%` of workspace budget, enforced by client-side `MAX_CREDITS_PER_RUN=500` fuse in `src/client.py`).
+- **Total Project Credit Spend (All Development + Production + Benchmark Runs):** **`596.1` credits** out of `15,000` (`< 4.0%` of workspace budget, enforced by client-side `MAX_CREDITS_PER_RUN=500` fuse in `src/client.py`).
 
 ---
 
@@ -101,11 +103,12 @@ All **24 deterministic `Decimal` checks** resolve cleanly with **`0 FAIL`** (`ou
 - `out/AAPL_FQ3_2024.xlsx` — Apple Fiscal Q3 2024 Form 10-Q institutional 5-tab workbook with Note 11 segment bridge, `$14.1B` escrow liquidity adjustment, and 10-Q omission audit log.
 - `out/LP_Portfolio_Comp_Master.xlsx` — Unified multi-issuer comparable workbook with `Company` / `Ticker` columns, `AutoFilter` across all 5 presentation tabs, and the live-formula `BI_Fact_Feed` (`tbl_Verified_KPIs`) star-schema tab.
 - `out/lp_verified_kpis.parquet` — Approval-gated ZSTD Parquet dataset automatically exported from `tbl_Verified_KPIs` via DuckDB (quarantining any `FAIL` or `REJECTED` metric).
-- `out/AMZN_Audited.pdf` & `out/AAPL_Audited.pdf` — Visual audit PDFs with 469 combined color-coded bounding boxes (`Green` = verified primary tie-outs, `Amber` = reconciled GAAP variances/footnotes, `Blue` = forward guidance & KPIs).
-- `out/validation_report.json` — Machine-readable 24-check `Decimal` accounting audit output.
+- `out/AMZN_Audited.pdf` & `out/AAPL_Audited.pdf` — Visual audit PDFs with 523 combined color-coded bounding boxes (`268` AMZN + `255` AAPL; `Green` = verified primary tie-outs, `Amber` = reconciled GAAP variances/footnotes, `Blue` = forward guidance & KPIs).
+- `out/validation_report.json` — Machine-readable 35-check `Decimal` accounting audit output.
+- `out/bundle_audit_report.json`, `out/workbook_audit_report.json`, & `out/unified_audit_report.json` — Pre-render bundle, post-render workbook, and unified audit gate reports.
 - `out/benchmark_results.md` — 4-tier accuracy, latency, and credit benchmark + negative DX test report.
 - `out/run_telemetry.jsonl` — Per-call Reducto job ID, duration, page count, and credit ledger.
-- `DX_NOTES.md` — 10 verified product, SDK, and SE workflow recommendations.
+- `DX_NOTES.md` — 11 verified product, SDK, and SE workflow recommendations.
 
 ---
 

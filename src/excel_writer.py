@@ -362,6 +362,172 @@ def _write_citation_link(
     return cell
 
 
+def _write_multi_page_citation_link(
+    ws: Worksheet,
+    row: int,
+    col: int,
+    ticker: str,
+    source_pdf: str,
+    cited_items: list[CitedNumber | CitedText | None],
+    *,
+    fallback_page: int | None = None,
+    fallback_note: str | None = None,
+) -> Any:
+    """Write a clickable Audited PDF provenance link (supporting multiple source pages) + hover comment."""
+    cell = ws.cell(row=row, column=col)
+    cell.border = BORDER_GRID
+    valid_items = [c for c in cited_items if c is not None and c.page is not None]
+    pages: list[int] = []
+    for item in valid_items:
+        assert item.page is not None
+        if item.page not in pages:
+            pages.append(item.page)
+    if not pages and fallback_page is not None:
+        pages = [fallback_page]
+    if not pages:
+        cell.value = "Derived / Formula"
+        cell.font = FONT_MUTED
+        return cell
+
+    pdf_file = f"{ticker.upper()}_Audited.pdf"
+    page_label = f"p. {pages[0]}" if len(pages) == 1 else f"pp. {', '.join(str(p) for p in pages)}"
+    cell.value = f"{pdf_file} ({page_label})"
+    cell.hyperlink = f"./{pdf_file}#page={pages[0]}"
+    cell.font = FONT_LINK
+    cell.alignment = Alignment(horizontal="left", vertical="center")
+
+    lines: list[str] = [f"Source: {source_pdf} ({page_label})"]
+    if valid_items:
+        confs: list[str] = []
+        for item in valid_items[:3]:
+            conf = (
+                f"{item.numerical_confidence:.3f}"
+                if item.numerical_confidence is not None
+                else str(item.confidence or "n/a")
+            )
+            confs.append(conf)
+            snippet = (item.raw_text or str(item.value or "")).replace("\n", " ")[:120]
+            lines.append(f"p.{item.page}: {snippet}")
+        lines.append(f"Confidence: {', '.join(confs)}")
+    else:
+        if fallback_note:
+            lines.append(fallback_note[:180])
+        lines.append("Confidence: deterministic")
+    comment = Comment("\n".join(lines), "Filing Provenance")
+    comment.width = 360
+    comment.height = min(130, 38 + 24 * len(lines))
+    cell.comment = comment
+    return cell
+
+
+def _resolve_check_citations(
+    b: DocumentExtractionBundle,
+    check_id: str,
+) -> list[CitedNumber | CitedText | None]:
+    """Map any deterministic reconciliation check_id to the exact CitedNumber/CitedText fields it validates."""
+    cid = check_id.upper()
+    fin = b.financials
+    q = fin.current_quarter
+    cum = fin.cumulative_period
+    seg = b.segments
+    cf = b.cash_flow
+    is_cum = cid.endswith("_FY") or cid.endswith("_9M") or "_9M_" in cid or "_TTM_" in cid
+
+    if "CASH_RESTRICTED_BRIDGE" in cid:
+        return [cf.cfs_ending_cash_and_restricted_cash, cf.bs_cash_and_cash_equivalents]
+    if "HEADLINE_ROUNDING" in cid:
+        return [fin.headline_q_net_sales_billions, q.total_net_sales]
+    if "LIQUIDITY_RESTRICTED_SECURITIES" in cid:
+        return [
+            cf.restricted_marketable_securities_amount,
+            cf.restricted_securities_footnote,
+            cf.bs_cash_and_cash_equivalents,
+            cf.bs_non_current_marketable_securities,
+        ]
+    if "SEG_OPINC" in cid:
+        items: list[CitedNumber | CitedText | None] = []
+        if seg.segment_operating_income_reconciliation:
+            rec0 = seg.segment_operating_income_reconciliation[0]
+            items.append(rec0.cum_amount if is_cum else rec0.q_amount)
+        if seg.reportable_segments:
+            s0 = seg.reportable_segments[0]
+            items.append(s0.cum_operating_income if is_cum else s0.q_operating_income)
+        items.append((cum.operating_income if cum else None) if is_cum else q.operating_income)
+        return items
+    if "SEG_SALES" in cid:
+        items = []
+        if seg.reportable_segments:
+            s0 = seg.reportable_segments[0]
+            items.append(s0.cum_net_sales if is_cum else s0.q_net_sales)
+        items.append((cum.total_net_sales if cum else None) if is_cum else q.total_net_sales)
+        return items
+    if "CATEGORY_SALES" in cid:
+        items = []
+        if seg.disaggregated_revenue_categories:
+            items.append(seg.disaggregated_revenue_categories[0].q_net_sales)
+        items.append(q.total_net_sales)
+        return items
+    if "REV_COMPONENTS" in cid:
+        per = cum if (is_cum and cum is not None) else q
+        return [per.product_net_sales, per.service_net_sales, per.total_net_sales]
+    if "GROSS_MARGIN" in cid:
+        return [q.gross_margin_dollars, q.mda_products_gross_margin, q.total_net_sales]
+    if "OPEX_SUM" in cid:
+        items = [q.total_operating_expenses]
+        if q.opex_breakdown:
+            items.append(q.opex_breakdown[0].amount)
+        return items
+    if "OPINC" in cid:
+        return [q.operating_income, q.pretax_income, q.total_operating_expenses]
+    if "EPS_RECONCILIATION" in cid:
+        return [q.eps_diluted, q.weighted_avg_shares_diluted, q.net_income]
+    if "NET_INCOME_BRIDGE" in cid:
+        per = cum if (is_cum and cum is not None) else q
+        return [per.net_income, per.pretax_income, per.income_tax_provision]
+    if "BS_IDENTITY" in cid:
+        return [cf.bs_total_assets, cf.bs_total_liabilities, cf.bs_total_stockholders_equity]
+    if "TERM_DEBT" in cid:
+        return [cf.footnote_total_term_debt_billions, cf.bs_current_term_debt, cf.bs_long_term_debt]
+    if "FCF_VARIANT_2" in cid and len(cf.free_cash_flow_variants) >= 2:
+        v = cf.free_cash_flow_variants[1]
+        return [v.current_value, cf.cum_operating_cash_flow, cf.ttm_equipment_finance_leases]
+    if "FCF_VARIANT_3" in cid and len(cf.free_cash_flow_variants) >= 3:
+        v = cf.free_cash_flow_variants[2]
+        return [v.current_value, cf.cum_operating_cash_flow, cf.ttm_other_finance_lease_principal_repayments]
+    if "PRIOR_TTM_FCF" in cid:
+        items = [cf.cum_prior_operating_cash_flow, cf.cum_prior_gross_capex_ppe_purchases]
+        if cf.free_cash_flow_variants:
+            items.insert(0, cf.free_cash_flow_variants[0].prior_value)
+        return items
+    if "TTM_FCF" in cid:
+        items = [cf.cum_operating_cash_flow, cf.cum_gross_capex_ppe_purchases]
+        if cf.free_cash_flow_variants:
+            items.insert(0, cf.free_cash_flow_variants[0].current_value)
+        return items
+    if "9M_FCF" in cid:
+        return [cf.cum_operating_cash_flow, cf.cum_gross_capex_ppe_purchases]
+    if "FCF" in cid:
+        return [cf.q_operating_cash_flow, cf.q_gross_capex_ppe_purchases, cf.cum_operating_cash_flow]
+    return [q.total_net_sales]
+
+
+def _resolve_omission_citations(
+    b: DocumentExtractionBundle,
+    field_label: str,
+) -> tuple[list[CitedNumber | CitedText | None], int]:
+    """Resolve the most relevant source filing page for an omitted-field audit log row."""
+    lbl = field_label.lower()
+    cf = b.cash_flow
+    if "cash flow" in lbl:
+        return ([cf.cum_operating_cash_flow, cf.cfs_ending_cash_and_restricted_cash], 1)
+    if "lease" in lbl:
+        return ([cf.bs_total_liabilities, cf.bs_long_term_debt], 1)
+    if "paid unit" in lbl:
+        kpi_matches = [k.yoy_pct_disclosed for k in b.financials.operational_kpis if "unit" in k.metric_name.lower()]
+        return (kpi_matches or [b.financials.current_quarter.total_net_sales], 1)
+    return ([], 1)
+
+
 def _yoy_pct_formula(cur_cell: str, prior_cell: str) -> str:
     """Excel YoY % formula with explicit sign-flip guard (`Loss-to-Profit` / `Profit-to-Loss`)."""
     return (
@@ -3280,7 +3446,8 @@ def _populate_notes_sheet(
         "Details / Formula / Verbatim Definition",
         "LHS / Disclosed",
         "RHS / Benchmark",
-        "Variance / Reference",
+        "Variance",
+        "Source Provenance",
     ]
     title = (
         "LP Portfolio Comparable — Filing Metadata, Accounting Definitions, Reconciliations & Omissions"
@@ -3316,7 +3483,17 @@ def _populate_notes_sheet(
             ws.cell(row=row, column=3, value=attr).font = FONT_LABEL_BOLD
             ws.cell(row=row, column=4, value=stat).font = FONT_LABEL
             ws.cell(row=row, column=5, value=detail).font = FONT_LABEL
-            for col_i in range(1, 9):
+            _write_multi_page_citation_link(
+                ws,
+                row,
+                9,
+                cls.ticker,
+                p.source_pdf,
+                [b.financials.current_quarter.total_net_sales] if "Currency" in attr else [],
+                fallback_page=1,
+                fallback_note=f"Filing cover / header metadata ({p.source_pdf})",
+            )
+            for col_i in range(1, 10):
                 ws.cell(row=row, column=col_i).border = BORDER_GRID
             row += 1
 
@@ -3334,7 +3511,17 @@ def _populate_notes_sheet(
             c = ws.cell(row=row, column=5, value=cls.calendar_comparability_note)
             c.font = FONT_INPUT_BLUE
             c.alignment = Alignment(wrap_text=True)
-            for col_i in range(1, 9):
+            _write_multi_page_citation_link(
+                ws,
+                row,
+                9,
+                cls.ticker,
+                b.provenance.source_pdf,
+                [],
+                fallback_page=1,
+                fallback_note=f"Fiscal calendar disclosure ({cls.period_end_date})",
+            )
+            for col_i in range(1, 10):
                 ws.cell(row=row, column=col_i).border = BORDER_GRID
             ws.row_dimensions[row].height = 26
             row += 1
@@ -3350,8 +3537,15 @@ def _populate_notes_sheet(
                 defn.alignment = Alignment(wrap_text=True)
                 _write_cited_number(ws, row, 6, v.current_value, source_pdf=b.provenance.source_pdf)
                 _write_cited_number(ws, row, 7, v.prior_value, source_pdf=b.provenance.source_pdf)
-                _write_citation_link(ws, row, 8, cls.ticker, v.verbatim_definition, v.current_value)
-                for col_i in range(1, 9):
+                _write_multi_page_citation_link(
+                    ws,
+                    row,
+                    9,
+                    cls.ticker,
+                    b.provenance.source_pdf,
+                    [v.verbatim_definition, v.current_value, v.prior_value],
+                )
+                for col_i in range(1, 10):
                     ws.cell(row=row, column=col_i).border = BORDER_GRID
                 ws.row_dimensions[row].height = 32
                 row += 1
@@ -3365,7 +3559,16 @@ def _populate_notes_sheet(
                 column=5,
                 value="Filing does not label Free Cash Flow; 9M YTD FCF is computed via Excel formula (=Cash generated by operating activities - Payments for acquisition of property, plant and equipment).",
             ).font = FONT_LABEL
-            for col_i in range(1, 9):
+            _write_multi_page_citation_link(
+                ws,
+                row,
+                9,
+                cls.ticker,
+                b.provenance.source_pdf,
+                [b.cash_flow.cum_operating_cash_flow, b.cash_flow.cum_gross_capex_ppe_purchases],
+                fallback_page=1,
+            )
+            for col_i in range(1, 10):
                 ws.cell(row=row, column=col_i).border = BORDER_GRID
             row += 1
 
@@ -3404,7 +3607,16 @@ def _populate_notes_sheet(
                 c8 = ws.cell(row=row, column=8, value=float(chk.difference))
                 c8.number_format = FMT_CURRENCY
                 c8.font = FONT_FORMULA_BLACK
-            for col_i in range(1, 9):
+            _write_multi_page_citation_link(
+                ws,
+                row,
+                9,
+                cls.ticker,
+                b.provenance.source_pdf,
+                _resolve_check_citations(b, chk.check_id),
+                fallback_page=1,
+            )
+            for col_i in range(1, 10):
                 ws.cell(row=row, column=col_i).border = BORDER_GRID
             ws.row_dimensions[row].height = 28
             row += 1
@@ -3423,13 +3635,24 @@ def _populate_notes_sheet(
             rc = ws.cell(row=row, column=5, value=reason)
             rc.font = FONT_LABEL
             rc.alignment = Alignment(wrap_text=True)
-            for col_i in range(1, 9):
+            omission_cites, fallback_pg = _resolve_omission_citations(b, field_label)
+            _write_multi_page_citation_link(
+                ws,
+                row,
+                9,
+                cls.ticker,
+                b.provenance.source_pdf,
+                omission_cites,
+                fallback_page=fallback_pg,
+                fallback_note=f"Confirmed undisclosed in {b.provenance.source_pdf}",
+            )
+            for col_i in range(1, 10):
                 ws.cell(row=row, column=col_i).border = BORDER_GRID
             ws.row_dimensions[row].height = 24
             row += 1
 
     if is_master:
-        ws.auto_filter.ref = f"A4:H{max(5, row - 1)}"
+        ws.auto_filter.ref = f"A4:I{max(5, row - 1)}"
 
     _auto_fit_columns(ws, min_width=14, max_width=58)
 
