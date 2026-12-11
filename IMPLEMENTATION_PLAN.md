@@ -27,7 +27,7 @@ Scaffold the repository with `uv` (Python 3.12+):
 
 ```text
 reducto-lp-earnings/
-├── .agent/
+├── .agents/
 │   └── skills/
 │       ├── reducto-v3-sdk/
 │       │   └── SKILL.md
@@ -82,14 +82,14 @@ reducto-lp-earnings/
 
 Before writing pipeline code, create these two workspace skill files so every subsequent task adheres to Reducto V3 conventions and logs real DX feedback:
 
-### `.agent/skills/reducto-v3-sdk/SKILL.md`
+### `.agents/skills/reducto-v3-sdk/SKILL.md`
 Include concise instructions covering:
 - **SDK Verification First:** Always inspect the installed `reducto` Python SDK signatures (`client.upload`, `client.classify.run`, `client.parse.run`, `client.extract.run`) using Python introspection before writing wrapper methods so parameter names match the exact SDK version.
 - **Parse-Once, Extract-Many:** Upload each PDF once (`upload = client.upload(file=Path(...))`), run `parse` once with explicit `model="r-1"`, store `parse_res.job_id`, and pass `input=f"jobid://{job_id}"` to all `extract` calls. Do not use deprecated `/pipeline` code endpoints.
 - **Mutually Exclusive Flags:** Never pass chunking options when `citations.enabled=True` in Extract. Never combine `return_citations=True` with `merge_tables=True` in Parse (except in an isolated DX test case to document the `400` error behavior).
 - **Normalized Coordinates:** Reducto bbox `{left, top, width, height}` values are `[0.0, 1.0]` ratios of page dimensions; `page` is 1-indexed. Convert to `fitz.Rect(left*W, top*H, (left+width)*W, (top+height)*H)` on `doc[page - 1]`.
 
-### `.agent/skills/dx-telemetry-logger/SKILL.md`
+### `.agents/skills/dx-telemetry-logger/SKILL.md`
 Include concise instructions covering:
 - Every time an SDK call exhibits friction (parameter inconsistency, opaque 4xx/422 error, missing Pydantic helper for unwrapping `{value, citations}`, multi-page table split on Apple Note 4 pp. 10-11, missing pre-flight credit estimate on dense pages like Amazon pp. 10-12), append a structured entry to `DX_NOTES.md` with:
   1. `Title & Category` (`End-Customer UX` | `SE POC Velocity` | `SDK/API Ergonomics`)
@@ -263,7 +263,7 @@ Output a clean markdown comparison table showing: **Model Tier | Accounting Chec
 Execute in strict sequence and verify each gate before advancing:
 
 - **Phase 1 — Bootstrap & Skills (15 min):**
-  - Initialize `uv` project, `.gitignore` (`.env`, `.cache/`, `out/`, `__pycache__/`), `.agent/skills/`, and `config.py`.
+  - Initialize `uv` project, `.gitignore` (`.env`, `.cache/`, `out/`, `__pycache__/`), `.agents/skills/`, and `config.py`.
   - Gate 1: Verify `REDUCTO_API_KEY` loads from `.env` and inspect installed `reducto` SDK method signatures via Python introspection.
 - **Phase 2 — Classify, Parse-Once Cache, & Telemetry Wrapper (30 min):**
   - Implement `src/client.py` with SHA-256 job caching, spend-cap fuse, and JSONL telemetry (`out/run_telemetry.jsonl`).

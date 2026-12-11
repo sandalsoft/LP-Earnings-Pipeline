@@ -135,7 +135,7 @@ Create `src/dashboard_shim.py` backed by `duckdb`, `fastapi`, `openpyxl`, and `p
 
 ### B.3 Dynamic Visual Provenance Crop Geometry (`render_citation_crop_png`)
 
-To ensure BI hover tooltips show human-readable context rather than an isolated digit box, `render_citation_crop_png()` implements smart full-row framing following [reducto-v3-sdk](file:///Users/eric/Development/code/ReductoAI/earnings_process_interview/.agent/skills/reducto-v3-sdk/SKILL.md#L32-L40):
+To ensure BI hover tooltips show human-readable context rather than an isolated digit box, `render_citation_crop_png()` implements smart full-row framing following [reducto-v3-sdk](file:///Users/eric/Development/code/ReductoAI/earnings_process_interview/.agents/skills/reducto-v3-sdk/SKILL.md#L32-L40):
 
 1. Open `out/{TICKER}_Audited.pdf` (which already contains the subtle role-colored annotations from [annotate_pdf.py](file:///Users/eric/Development/code/ReductoAI/earnings_process_interview/src/annotate_pdf.py#L91-L159); fall back to raw source PDF if absent) and index `page = doc[source_page - 1]`.
 2. Convert normalized `bbox_coords` `(left, top, width, height)` using `W, H = page.rect.width, page.rect.height`:
