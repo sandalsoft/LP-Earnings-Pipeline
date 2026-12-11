@@ -207,24 +207,52 @@ class WorkbookValidationError(RuntimeError):
 # ---------------------------------------------------------------------------
 
 CELL_REF_RE = re.compile(r"^\$?([A-Z]{1,3})\$?(\d+)$")
+CROSS_SHEET_CELL_REF_RE = re.compile(r"^(?:'([^']+)'|([A-Za-z0-9_]+))!\$?([A-Z]{1,3})\$?(\d+)$")
+CROSS_SHEET_RANGE_PREFIX_RE = re.compile(r"^(?:'([^']+)'|([A-Za-z0-9_]+))!(.+)$")
+
+EXPECTED_BI_FEED_HEADERS: tuple[str, ...] = (
+    "ticker",
+    "period_end",
+    "fiscal_label",
+    "period_scope",
+    "statement_tab",
+    "metric_id",
+    "value_millions",
+    "unit",
+    "yoy_pct",
+    "audit_state",
+    "numerical_confidence",
+    "source_page",
+    "bbox_coords",
+    "signoff_status",
+)
+VALID_BI_AUDIT_STATES = frozenset({"PASS", "DERIVED", "EXPLAINED", "FAIL"})
 
 
 def _split_top_level_args(arg_str: str) -> list[str]:
     args: list[str] = []
     depth = 0
     in_str = False
+    in_sq = False
     cur: list[str] = []
     i = 0
     while i < len(arg_str):
         ch = arg_str[i]
-        if ch == '"':
+        if ch == '"' and not in_sq:
             if in_str and i + 1 < len(arg_str) and arg_str[i + 1] == '"':
                 cur.append('""')
                 i += 2
                 continue
             in_str = not in_str
             cur.append(ch)
-        elif not in_str:
+        elif ch == "'" and not in_str:
+            if in_sq and i + 1 < len(arg_str) and arg_str[i + 1] == "'":
+                cur.append("''")
+                i += 2
+                continue
+            in_sq = not in_sq
+            cur.append(ch)
+        elif not in_str and not in_sq:
             if ch == "(":
                 depth += 1
                 cur.append(ch)
@@ -249,15 +277,23 @@ def _find_top_level_operator(expr: str, ops: tuple[str, ...]) -> tuple[int, str]
     """Find rightmost (for left-associative arithmetic) or first top-level comparison operator."""
     depth = 0
     in_str = False
+    in_sq = False
     i = 0
     matches: list[tuple[int, str]] = []
     while i < len(expr):
         ch = expr[i]
-        if ch == '"':
+        if ch == '"' and not in_sq:
             in_str = not in_str
             i += 1
             continue
-        if not in_str:
+        if ch == "'" and not in_str:
+            if in_sq and i + 1 < len(expr) and expr[i + 1] == "'":
+                i += 2
+                continue
+            in_sq = not in_sq
+            i += 1
+            continue
+        if not in_str and not in_sq:
             if ch == "(":
                 depth += 1
             elif ch == ")":
@@ -278,20 +314,32 @@ def _find_top_level_operator(expr: str, ops: tuple[str, ...]) -> tuple[int, str]
 
 
 class ExcelSheetEvaluator:
-    """Evaluates live Excel formulas on an `openpyxl` Worksheet in pure Python."""
+    """Evaluates live Excel formulas on an `openpyxl` Worksheet in pure Python (including cross-sheet refs)."""
 
-    def __init__(self, ws: Worksheet) -> None:
+    def __init__(
+        self,
+        ws: Worksheet,
+        *,
+        peer_evaluators: dict[str, ExcelSheetEvaluator] | None = None,
+        shared_visiting: set[tuple[str, str]] | None = None,
+    ) -> None:
         self.ws = ws
         self._cache: dict[str, Any] = {}
-        self._visiting: set[str] = set()
+        self._peers: dict[str, ExcelSheetEvaluator] = (
+            peer_evaluators if peer_evaluators is not None else {ws.title: self}
+        )
+        self._visiting_global: set[tuple[str, str]] = (
+            shared_visiting if shared_visiting is not None else set()
+        )
 
     def eval_cell(self, coord: str) -> Any:
         norm = coord.replace("$", "").upper()
         if norm in self._cache:
             return self._cache[norm]
-        if norm in self._visiting:
+        visit_key = (self.ws.title, norm)
+        if visit_key in self._visiting_global:
             return "#REF!"
-        self._visiting.add(norm)
+        self._visiting_global.add(visit_key)
         try:
             raw = self.ws[norm].value
             if isinstance(raw, str) and raw.startswith("="):
@@ -301,10 +349,26 @@ class ExcelSheetEvaluator:
             self._cache[norm] = res
             return res
         finally:
-            self._visiting.discard(norm)
+            self._visiting_global.discard(visit_key)
+
+    def eval_cross_sheet_ref(self, sheet_name: str, coord: str) -> Any:
+        peer = self._peers.get(sheet_name)
+        if peer is None:
+            return "#REF!"
+        return peer.eval_cell(coord)
 
     def _expand_range(self, rng: str) -> list[Any]:
-        left_s, right_s = rng.split(":", 1)
+        target_eval: ExcelSheetEvaluator = self
+        clean_rng = rng.strip()
+        m_prefix = CROSS_SHEET_RANGE_PREFIX_RE.match(clean_rng)
+        if m_prefix:
+            target_sheet = (m_prefix.group(1) or m_prefix.group(2) or "").replace("''", "'")
+            peer = self._peers.get(target_sheet)
+            if peer is None:
+                return ["#REF!"]
+            target_eval = peer
+            clean_rng = m_prefix.group(3)
+        left_s, right_s = clean_rng.split(":", 1)
         m1 = CELL_REF_RE.match(left_s.strip())
         m2 = CELL_REF_RE.match(right_s.strip())
         if not m1 or not m2:
@@ -314,7 +378,7 @@ class ExcelSheetEvaluator:
         vals: list[Any] = []
         for r in range(min(r1, r2), max(r1, r2) + 1):
             for c in range(min(c1, c2), max(c1, c2) + 1):
-                vals.append(self.eval_cell(f"{get_column_letter(c)}{r}"))
+                vals.append(target_eval.eval_cell(f"{get_column_letter(c)}{r}"))
         return vals
 
     def eval_expr(self, expr: str) -> Any:
@@ -421,6 +485,13 @@ class ExcelSheetEvaluator:
             fn_name = fn_match.group(1).upper()
             raw_args = _split_top_level_args(fn_match.group(2))
             return self._eval_function(fn_name, raw_args)
+
+        # Cross-sheet cell reference (e.g., Financials!E8 or 'Cash Flow'!H26)
+        m_cs = CROSS_SHEET_CELL_REF_RE.match(s)
+        if m_cs:
+            target_sheet = (m_cs.group(1) or m_cs.group(2) or "").replace("''", "'")
+            target_coord = f"{m_cs.group(3).upper()}{m_cs.group(4)}"
+            return self.eval_cross_sheet_ref(target_sheet, target_coord)
 
         # Single cell reference
         if CELL_REF_RE.match(s.upper()):
@@ -1448,46 +1519,53 @@ def audit_openpyxl_workbook(
     """Audit (and optionally repair) an in-memory `openpyxl.Workbook` object before or after disk write."""
     wb_name = workbook_name
     issues: list[AuditIssue] = []
-    evaluators: dict[str, ExcelSheetEvaluator] = {
-        name: ExcelSheetEvaluator(wb[name]) for name in wb.sheetnames
-    }
+    evaluators: dict[str, ExcelSheetEvaluator] = {}
+    shared_visiting: set[tuple[str, str]] = set()
+    for name in wb.sheetnames:
+        evaluators[name] = ExcelSheetEvaluator(
+            wb[name], peer_evaluators=evaluators, shared_visiting=shared_visiting
+        )
 
     for sheet_name in wb.sheetnames:
         ws = wb[sheet_name]
         ev = evaluators[sheet_name]
+        is_bi_feed = sheet_name == "BI_Fact_Feed"
 
         # --- Check A: Row 2 Subtitle & Sheet Text Editorial / Narrative Hygiene (Rule 3) ---
-        sub_val = ws.cell(row=2, column=1).value
-        if isinstance(sub_val, str):
-            sub_hits = _scan_text_violations(sub_val)
-            if sub_hits:
-                issues.append(
-                    AuditIssue(
-                        rule_id="R3_EDITORIAL_TELEMETRY",
-                        brief_rule=3,
-                        severity="WARNING",
-                        target="workbook",
-                        workbook_name=wb_name,
-                        location=f"{sheet_name}!A2",
-                        message=f"Worksheet subtitle contains editorial/pipeline commentary ({sub_hits[0][2]}).",
-                        actual_value=sub_val,
-                        expected_value=FACTUAL_SUBTITLE,
-                        auto_fixed=fix,
-                        fix_action="Replaced Row 2 subtitle with neutral factual unit/color legend." if fix else None,
+        if not is_bi_feed:
+            sub_val = ws.cell(row=2, column=1).value
+            if isinstance(sub_val, str):
+                sub_hits = _scan_text_violations(sub_val)
+                if sub_hits:
+                    issues.append(
+                        AuditIssue(
+                            rule_id="R3_EDITORIAL_TELEMETRY",
+                            brief_rule=3,
+                            severity="WARNING",
+                            target="workbook",
+                            workbook_name=wb_name,
+                            location=f"{sheet_name}!A2",
+                            message=f"Worksheet subtitle contains editorial/pipeline commentary ({sub_hits[0][2]}).",
+                            actual_value=sub_val,
+                            expected_value=FACTUAL_SUBTITLE,
+                            auto_fixed=fix,
+                            fix_action="Replaced Row 2 subtitle with neutral factual unit/color legend." if fix else None,
+                        )
                     )
-                )
-                if fix:
-                    ws.cell(row=2, column=1, value=FACTUAL_SUBTITLE)
+                    if fix:
+                        ws.cell(row=2, column=1, value=FACTUAL_SUBTITLE)
 
         # Scan all cells on sheet for formula evaluation errors, font color discipline, and prohibited prose
-        for r in range(4, ws.max_row + 1):
+        min_scan_row = 2 if is_bi_feed else 4
+        min_data_row = 2 if is_bi_feed else 5
+        for r in range(min_scan_row, ws.max_row + 1):
             for c in range(1, ws.max_column + 1):
                 cell = ws.cell(row=r, column=c)
                 val = cell.value
                 coord = f"{get_column_letter(c)}{r}"
 
                 # Formula error check & Wall Street black/blue color discipline (Rule 1)
-                if r >= 5 and isinstance(val, str) and val.startswith("="):
+                if r >= min_data_row and isinstance(val, str) and val.startswith("="):
                     eval_res = ev.eval_cell(coord)
                     if isinstance(eval_res, str) and eval_res.startswith("#"):
                         issues.append(
@@ -1527,7 +1605,12 @@ def audit_openpyxl_workbook(
                         if fix:
                             bold = bool(cell.font.bold) if cell.font else False
                             cell.font = Font(name="Calibri", size=10, bold=bold, color="000000")
-                elif r >= 5 and isinstance(val, (int, float)) and not isinstance(val, bool) and sheet_name != "Notes":
+                elif (
+                    r >= min_data_row
+                    and isinstance(val, (int, float))
+                    and not isinstance(val, bool)
+                    and sheet_name not in ("Notes", "BI_Fact_Feed")
+                ):
                     color = (cell.font.color.rgb if cell.font and cell.font.color else "") or ""
                     if not color.endswith("0000FF"):
                         issues.append(
@@ -1638,6 +1721,8 @@ def audit_openpyxl_workbook(
             _audit_cash_flow_sheet(ws, ev, wb_name, issues, fix=fix)
         elif sheet_name == "Guidance":
             _audit_guidance_sheet(ws, ev, wb_name, issues, fix=fix)
+        elif sheet_name == "BI_Fact_Feed":
+            _audit_bi_fact_feed_sheet(ws, ev, wb_name, issues)
 
     # --- Check C: Cross-Sheet Reconciliation (`Financials` vs. `Segments`) ---
     if "Financials" in wb.sheetnames and "Segments" in wb.sheetnames:
@@ -2849,6 +2934,169 @@ def _audit_guidance_sheet(
                 )
 
 
+def _audit_bi_fact_feed_sheet(
+    ws: Worksheet,
+    ev: ExcelSheetEvaluator,
+    wb_name: str,
+    issues: list[AuditIssue],
+) -> None:
+    """Validate the machine-normalized `BI_Fact_Feed` tab and its `tbl_Verified_KPIs` Named Table."""
+    if "tbl_Verified_KPIs" not in ws.tables:
+        issues.append(
+            AuditIssue(
+                rule_id="R1_BI_FEED_SCHEMA",
+                brief_rule=1,
+                severity="ERROR",
+                target="workbook",
+                workbook_name=wb_name,
+                location="BI_Fact_Feed!A1:N1",
+                message="BI_Fact_Feed worksheet is missing OpenXML ListObject Named Table 'tbl_Verified_KPIs'.",
+                actual_value=str(list(ws.tables.keys())),
+                expected_value="tbl_Verified_KPIs",
+            )
+        )
+
+    actual_headers = tuple(str(ws.cell(row=1, column=c).value or "").strip() for c in range(1, 15))
+    if actual_headers != EXPECTED_BI_FEED_HEADERS:
+        issues.append(
+            AuditIssue(
+                rule_id="R1_BI_FEED_SCHEMA",
+                brief_rule=1,
+                severity="ERROR",
+                target="workbook",
+                workbook_name=wb_name,
+                location="BI_Fact_Feed!A1:N1",
+                message="BI_Fact_Feed column headers do not match the 14-column star-schema contract.",
+                actual_value=", ".join(actual_headers),
+                expected_value=", ".join(EXPECTED_BI_FEED_HEADERS),
+            )
+        )
+        return
+
+    seen_keys: dict[tuple[str, str, str], int] = {}
+    for r in range(2, ws.max_row + 1):
+        tkr = str(ws.cell(row=r, column=1).value or "").strip().upper()
+        scope = str(ws.cell(row=r, column=4).value or "").strip()
+        metric_id = str(ws.cell(row=r, column=6).value or "").strip()
+        if not tkr and not metric_id:
+            continue
+
+        pk = (tkr, scope, metric_id)
+        if pk in seen_keys:
+            issues.append(
+                AuditIssue(
+                    rule_id="R1_DUPLICATE_LINE_ITEM",
+                    brief_rule=1,
+                    severity="ERROR",
+                    target="workbook",
+                    workbook_name=wb_name,
+                    location=f"BI_Fact_Feed!F{r}",
+                    message=f"Duplicate BI_Fact_Feed primary key {pk} (already defined on row {seen_keys[pk]}).",
+                    actual_value=str(pk),
+                    expected_value="Unique (ticker, period_scope, metric_id)",
+                )
+            )
+        else:
+            seen_keys[pk] = r
+
+        val_raw = ws.cell(row=r, column=7).value
+        if not isinstance(val_raw, str) or not val_raw.startswith("=") or "!" not in val_raw:
+            issues.append(
+                AuditIssue(
+                    rule_id="R1_FORMULA_ERROR",
+                    brief_rule=1,
+                    severity="ERROR",
+                    target="workbook",
+                    workbook_name=wb_name,
+                    location=f"BI_Fact_Feed!G{r}",
+                    message=f"BI_Fact_Feed value_millions for {metric_id} must be a live cross-sheet '=' formula.",
+                    actual_value=str(val_raw),
+                    expected_value="Cross-sheet formula (e.g., =Financials!E8)",
+                )
+            )
+        else:
+            eval_val = ev.eval_cell(f"G{r}")
+            if isinstance(eval_val, str) and eval_val.startswith("#"):
+                issues.append(
+                    AuditIssue(
+                        rule_id="R1_FORMULA_ERROR",
+                        brief_rule=1,
+                        severity="ERROR",
+                        target="workbook",
+                        workbook_name=wb_name,
+                        location=f"BI_Fact_Feed!G{r}",
+                        message=f"Cross-sheet formula {val_raw} evaluated to {eval_val}.",
+                        actual_value=str(eval_val),
+                        expected_value="Numeric value",
+                    )
+                )
+
+        audit_state = str(ws.cell(row=r, column=10).value or "").strip().upper()
+        if audit_state not in VALID_BI_AUDIT_STATES:
+            issues.append(
+                AuditIssue(
+                    rule_id="R1_BI_FEED_SCHEMA",
+                    brief_rule=1,
+                    severity="ERROR",
+                    target="workbook",
+                    workbook_name=wb_name,
+                    location=f"BI_Fact_Feed!J{r}",
+                    message=f"Invalid BI_Fact_Feed audit_state {audit_state!r}.",
+                    actual_value=audit_state,
+                    expected_value="PASS | DERIVED | EXPLAINED | FAIL",
+                )
+            )
+
+        num_conf = ws.cell(row=r, column=11).value
+        if isinstance(num_conf, (int, float)) and not isinstance(num_conf, bool):
+            if not (0.0 <= float(num_conf) <= 1.0):
+                issues.append(
+                    AuditIssue(
+                        rule_id="R1_PROVENANCE_BOUNDS",
+                        brief_rule=1,
+                        severity="ERROR",
+                        target="workbook",
+                        workbook_name=wb_name,
+                        location=f"BI_Fact_Feed!K{r}",
+                        message=f"numerical_confidence {num_conf} outside [0.0, 1.0].",
+                        actual_value=str(num_conf),
+                        expected_value="[0.0, 1.0]",
+                    )
+                )
+
+        bbox_str = ws.cell(row=r, column=13).value
+        if isinstance(bbox_str, str) and bbox_str.strip():
+            parts = [p.strip() for p in bbox_str.split(",")]
+            valid_bbox = False
+            if len(parts) == 4:
+                try:
+                    l_v, t_v, w_v, h_v = (float(x) for x in parts)
+                    valid_bbox = (
+                        0.0 <= l_v <= 1.0
+                        and 0.0 <= t_v <= 1.0
+                        and w_v > 0.0
+                        and h_v > 0.0
+                        and l_v + w_v <= 1.05
+                        and t_v + h_v <= 1.05
+                    )
+                except ValueError:
+                    valid_bbox = False
+            if not valid_bbox:
+                issues.append(
+                    AuditIssue(
+                        rule_id="R1_PROVENANCE_BOUNDS",
+                        brief_rule=1,
+                        severity="ERROR",
+                        target="workbook",
+                        workbook_name=wb_name,
+                        location=f"BI_Fact_Feed!M{r}",
+                        message=f"Invalid normalized bbox_coords {bbox_str!r}.",
+                        actual_value=bbox_str,
+                        expected_value="left,top,width,height in [0.0, 1.0]",
+                    )
+                )
+
+
 # ---------------------------------------------------------------------------
 # Layer 3: Completeness, Cross-Tab Consistency & Source-Document Checks
 # ---------------------------------------------------------------------------
@@ -2950,6 +3198,8 @@ def _discover_source_documents(
     tickers: set[str] = set()
     notes_names: dict[str, str] = {}
     for ws in wb.worksheets:
+        if ws.title == "BI_Fact_Feed":
+            continue
         for r in range(5, ws.max_row + 1):
             t = str(ws.cell(row=r, column=2).value or "").strip().upper()
             if re.fullmatch(r"[A-Z]{1,6}", t):
@@ -2986,6 +3236,8 @@ def _ticker_text_corpus(wb: Any, ticker: str) -> tuple[str, list[tuple[str, str,
     texts: list[str] = []
     nums: list[tuple[str, str, int, int, Any]] = []
     for ws in wb.worksheets:
+        if ws.title == "BI_Fact_Feed":
+            continue
         for r in range(5, ws.max_row + 1):
             if str(ws.cell(row=r, column=2).value or "").strip().upper() != ticker:
                 continue
