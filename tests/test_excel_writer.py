@@ -12,7 +12,15 @@ from openpyxl.utils.cell import coordinate_to_tuple
 from openpyxl.worksheet.worksheet import Worksheet
 
 from schemas import DocumentExtractionBundle
-from src.excel_writer import REQUIRED_SHEETS, write_issuer_workbook, write_master_comp_workbook
+from src.excel_writer import (
+    BI_FEED_HEADERS,
+    BI_FEED_SHEET,
+    BI_TABLE_NAME,
+    PRESENTATION_SHEETS,
+    REQUIRED_SHEETS,
+    write_issuer_workbook,
+    write_master_comp_workbook,
+)
 from src.validate import validate_bundle
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
@@ -248,7 +256,7 @@ def test_all_three_workbooks_meet_wall_street_standards_and_ban_editorial_text(t
         hyperlink_count = 0
         loss_to_profit_guards = 0
 
-        for sheet_name in REQUIRED_SHEETS:
+        for sheet_name in PRESENTATION_SHEETS:
             ws = wb[sheet_name]
             assert ws.freeze_panes == "A5"
             if is_master:
@@ -292,6 +300,26 @@ def test_all_three_workbooks_meet_wall_street_standards_and_ban_editorial_text(t
                         if cell.hyperlink is not None:
                             hyperlink_count += 1
                             assert "reducto.ai" not in (cell.hyperlink.target or "").lower()
+
+        # Verify Plane 2: `BI_Fact_Feed` tab and `tbl_Verified_KPIs` Named Table
+        ws_bi = wb[BI_FEED_SHEET]
+        assert ws_bi.freeze_panes == "A2"
+        assert BI_TABLE_NAME in ws_bi.tables
+        actual_bi_headers = tuple(ws_bi.cell(row=1, column=c).value for c in range(1, 15))
+        assert actual_bi_headers == BI_FEED_HEADERS
+        assert ws_bi.max_row >= 25
+        for r in range(2, ws_bi.max_row + 1):
+            val_formula = ws_bi.cell(row=r, column=7).value
+            assert isinstance(val_formula, str) and val_formula.startswith("=") and "!" in val_formula
+            val_color = (ws_bi.cell(row=r, column=7).font.color.rgb if ws_bi.cell(row=r, column=7).font.color else "")
+            assert val_color.endswith("000000")
+            for c in range(1, 15):
+                cell_v = ws_bi.cell(row=r, column=c).value
+                if isinstance(cell_v, str) and not cell_v.startswith("="):
+                    for pat in BANNED_CELL_PATTERNS:
+                        assert not pat.search(cell_v), (
+                            f"Banned pattern {pat.pattern!r} found in {wb_path.name} BI_Fact_Feed!R{r}C{c}: {cell_v!r}"
+                        )
 
         assert blue_input_cells >= 45
         assert black_formula_cells >= 45

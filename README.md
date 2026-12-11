@@ -99,9 +99,24 @@ All **24 deterministic `Decimal` checks** resolve cleanly with **`0 FAIL`** (`ou
 
 - `out/AMZN_Q4_2024.xlsx` — Amazon Q4 & FY 2024 institutional 5-tab workbook with charts, blue inputs, black live formulas, hover citations, and PDF links.
 - `out/AAPL_FQ3_2024.xlsx` — Apple Fiscal Q3 2024 Form 10-Q institutional 5-tab workbook with Note 11 segment bridge, `$14.1B` escrow liquidity adjustment, and 10-Q omission audit log.
-- `out/LP_Portfolio_Comp_Master.xlsx` — Unified multi-issuer comparable workbook with `Company` / `Ticker` columns and `AutoFilter` enabled across all 5 tabs.
+- `out/LP_Portfolio_Comp_Master.xlsx` — Unified multi-issuer comparable workbook with `Company` / `Ticker` columns, `AutoFilter` across all 5 presentation tabs, and the live-formula `BI_Fact_Feed` (`tbl_Verified_KPIs`) star-schema tab.
+- `out/lp_verified_kpis.parquet` — Approval-gated ZSTD Parquet dataset automatically exported from `tbl_Verified_KPIs` via DuckDB (quarantining any `FAIL` or `REJECTED` metric).
 - `out/AMZN_Audited.pdf` & `out/AAPL_Audited.pdf` — Visual audit PDFs with 469 combined color-coded bounding boxes (`Green` = verified primary tie-outs, `Amber` = reconciled GAAP variances/footnotes, `Blue` = forward guidance & KPIs).
 - `out/validation_report.json` — Machine-readable 24-check `Decimal` accounting audit output.
 - `out/benchmark_results.md` — 4-tier accuracy, latency, and credit benchmark + negative DX test report.
 - `out/run_telemetry.jsonl` — Per-call Reducto job ID, duration, page count, and credit ledger.
 - `DX_NOTES.md` — 10 verified product, SDK, and SE workflow recommendations.
+
+---
+
+## 7. Approval-Gated Internal Dashboard Bridge (Options A, B & C)
+
+1. **Option A — Dual-Plane Workbook (`BI_Fact_Feed` / `tbl_Verified_KPIs`):**
+   - Every workbook adds a 14-column star-schema Excel Named Table (`tbl_Verified_KPIs` on `BI_Fact_Feed`, configurable via `BI_FEED_VISIBILITY=visible|hidden`) whose `value_millions` and `yoy_pct` cells link via live cross-sheet `=` formulas (`=Financials!E8`, `='Cash Flow'!H26`) to analyst-reviewed cells.
+   - Analysts can edit exceptions in Excel or toggle `signoff_status` (`APPROVED`, `PENDING_REVIEW`, `REJECTED`), and downstream connectors inherit approved numbers automatically.
+2. **Option B — FastAPI + DuckDB BI & Visual Tooltip Shim (`make serve-bi`):**
+   - `GET /api/v1/kpis?format=json|csv|parquet` — Approval-gated feed for Power BI (`Get Data -> From Web`), Tableau, or Snowflake (`out/lp_verified_kpis.parquet`), strictly quarantining `audit_state == "FAIL"` and `signoff_status == "REJECTED"`.
+   - `GET /api/v1/citation-crop/{ticker}/{metric_id}.png` — On-the-fly 2x Retina `PyMuPDF` crop of the cited filing table row / footnote + colored bounding box (e.g., `/api/v1/citation-crop/AAPL/unrestricted_liquidity.png` renders Apple Note 4 p. 11's `$14.1B` State Aid escrow footnote inside Power BI / Tableau hover tooltips).
+   - `POST /api/v1/webhooks/workbook-approved` — Phase 2 enterprise approval webhook paired with Reducto's `@reductoai/xlsx` / `@reductoai/xlsx-editor` reference adapter ([sync_bespoke_model.ts](integrations/reducto_xlsx_sync/sync_bespoke_model.ts)).
+3. **Option C — Read-Only MCP Tool Wrapper (`make serve-mcp`):**
+   - Runs `uv run python -m src.mcp_verified_kpis` (`stdio` or `--transport streamable-http`) exposing `query_verified_kpis`, sandboxed read-only DuckDB `query_verified_sql`, and inline `get_citation_crop` PNG proof for Claude, ChatGPT Enterprise, and Copilot.

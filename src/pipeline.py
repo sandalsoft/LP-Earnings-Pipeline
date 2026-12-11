@@ -25,6 +25,7 @@ from src.audit_framework import (
 )
 from src.client import ReductoPipelineClient, extract_document_bundle
 from src.config import PipelineConfig, load_config
+from src.dashboard_shim import DashboardStore
 from src.excel_writer import build_issuer_workbook, build_master_comp_workbook
 from src.validate import BundleValidationReport, validate_bundle
 
@@ -115,7 +116,7 @@ def run_pipeline(
 
         # 2. Single-Issuer Institutional Excel Workbook (Gate 2: in-memory audit -> atomic publish or quarantine)
         wb_path = config.out_dir / _workbook_filename_for_bundle(bundle)
-        issuer_wb = build_issuer_workbook(bundle, report)
+        issuer_wb = build_issuer_workbook(bundle, report, bi_feed_visibility=config.bi_feed_visibility)
         wb_rep = publish_validated_workbook(
             issuer_wb,
             wb_path,
@@ -137,7 +138,7 @@ def run_pipeline(
 
     # 3. Master Multi-Issuer Comparable Workbook (Gate 2: in-memory audit -> atomic publish or quarantine)
     master_path = config.out_dir / "LP_Portfolio_Comp_Master.xlsx"
-    master_wb = build_master_comp_workbook(bundles, reports)
+    master_wb = build_master_comp_workbook(bundles, reports, bi_feed_visibility=config.bi_feed_visibility)
     master_rep = publish_validated_workbook(
         master_wb,
         master_path,
@@ -173,6 +174,24 @@ def run_pipeline(
     }
     val_json_path.write_text(json.dumps(val_payload, indent=2), encoding="utf-8")
     generated_files.append(val_json_path)
+
+    # 6. Approval-Gated DuckDB -> Parquet Export (`out/lp_verified_kpis.parquet`)
+    bi_store = DashboardStore(
+        workbook_path=master_path,
+        validation_json_path=val_json_path,
+        out_dir=config.out_dir,
+        parquet_path=config.verified_parquet_path,
+    )
+    try:
+        bi_meta = bi_store.sync_if_needed(force=True)
+        generated_files.append(config.verified_parquet_path)
+        console.print(
+            f"[bold green]✓[/bold green] [bold]BI Parquet Feed[/bold] | "
+            f"Verified={bi_meta.verified_count} Quarantined={bi_meta.quarantined_count} -> "
+            f"[cyan]{config.verified_parquet_path.name}[/cyan]"
+        )
+    finally:
+        bi_store.close()
 
     _print_summary_table(bundles, reports, client.credits_used if client else None)
     return bundles, reports, generated_files

@@ -6,6 +6,7 @@ import os
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
+from typing import Literal
 
 from dotenv import load_dotenv
 
@@ -16,6 +17,9 @@ FIXTURES_DIR = PROJECT_ROOT / "tests" / "fixtures"
 
 PARSE_CACHE_FILE = CACHE_DIR / "parse_jobs.json"
 TELEMETRY_FILE = OUT_DIR / "run_telemetry.jsonl"
+DEFAULT_PARQUET_FILENAME = "lp_verified_kpis.parquet"
+
+BiFeedVisibility = Literal["visible", "hidden"]
 
 DEFAULT_PARSE_MODEL = "r-1"
 MINI_PARSE_MODEL = "r-1-mini"
@@ -54,6 +58,11 @@ class PipelineConfig:
     out_dir: Path = OUT_DIR
     fixtures_dir: Path = FIXTURES_DIR
     parse_model: str = DEFAULT_PARSE_MODEL
+    bi_feed_visibility: BiFeedVisibility = "visible"
+
+    @property
+    def verified_parquet_path(self) -> Path:
+        return self.out_dir / DEFAULT_PARQUET_FILENAME
 
 
 def _resolve_pdf(env_var: str, candidates: tuple[Path, ...], label: str) -> Path:
@@ -99,6 +108,11 @@ def load_config(*, require_api_key: bool = True, load_env_file: bool = True) -> 
     amzn_pdf = _resolve_pdf("AMZN_PDF_PATH", AMZN_CANDIDATE_PATHS, "Amazon Q4 2024")
     aapl_pdf = _resolve_pdf("AAPL_PDF_PATH", AAPL_CANDIDATE_PATHS, "Apple FQ3 2024 10-Q")
 
+    raw_vis = os.environ.get("BI_FEED_VISIBILITY", "visible").strip().lower() or "visible"
+    if raw_vis not in ("visible", "hidden"):
+        raise ValueError(f"BI_FEED_VISIBILITY must be 'visible' or 'hidden', got {raw_vis!r}")
+    bi_vis: BiFeedVisibility = "hidden" if raw_vis == "hidden" else "visible"
+
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -107,4 +121,5 @@ def load_config(*, require_api_key: bool = True, load_env_file: bool = True) -> 
         max_credits_per_run=max_credits,
         amzn_pdf_path=amzn_pdf,
         aapl_pdf_path=aapl_pdf,
+        bi_feed_visibility=bi_vis,
     )

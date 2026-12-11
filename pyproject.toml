@@ -11,12 +11,17 @@ dependencies = [
     "pymupdf>=1.24",
     "python-dotenv>=1.0",
     "rich>=13.7",
+    "duckdb>=1.1.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+    "mcp>=2.0.0",
 ]
 
 [dependency-groups]
 dev = [
     "pytest>=8.2",
     "ruff>=0.6",
+    "httpx>=0.27.0",
 ]
 
 [tool.pytest.ini_options]

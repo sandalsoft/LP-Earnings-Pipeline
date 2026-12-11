@@ -11,21 +11,145 @@ multi-issuer portfolio workbook (`LP_Portfolio_Comp_Master.xlsx`) with:
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from openpyxl import Workbook
 from openpyxl.chart import BarChart, Reference
 from openpyxl.comments import Comment
-from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Protection, Side
 from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.datavalidation import DataValidation
+from openpyxl.worksheet.table import Table, TableStyleInfo
 from openpyxl.worksheet.worksheet import Worksheet
 
 from schemas import CitedNumber, CitedText, DocumentExtractionBundle, IncomeStatementPeriod
 from src.validate import BundleValidationReport
 
-REQUIRED_SHEETS = ("Financials", "Segments", "Cash Flow", "Guidance", "Notes")
+PRESENTATION_SHEETS = ("Financials", "Segments", "Cash Flow", "Guidance", "Notes")
+BI_FEED_SHEET = "BI_Fact_Feed"
+BI_TABLE_NAME = "tbl_Verified_KPIs"
+REQUIRED_SHEETS = (*PRESENTATION_SHEETS, BI_FEED_SHEET)
+
+BI_FEED_HEADERS: tuple[str, ...] = (
+    "ticker",
+    "period_end",
+    "fiscal_label",
+    "period_scope",
+    "statement_tab",
+    "metric_id",
+    "value_millions",
+    "unit",
+    "yoy_pct",
+    "audit_state",
+    "numerical_confidence",
+    "source_page",
+    "bbox_coords",
+    "signoff_status",
+)
+
+BiPeriodScope = Literal["3M", "6M", "9M", "FY", "TTM", "POINT_IN_TIME", "FORWARD_3M"]
+BiUnitCode = Literal["USD_M", "PCT", "USD_PER_SHARE", "SHARES_M", "COUNT"]
+BiAuditState = Literal["PASS", "DERIVED", "EXPLAINED", "FAIL"]
+
+
+@dataclass(frozen=True)
+class FactFeedAnchor:
+    """Compile-time cell coordinate and provenance pointer for a single `BI_Fact_Feed` row."""
+
+    ticker: str
+    period_end: str
+    fiscal_label: str
+    period_scope: BiPeriodScope
+    statement_tab: Literal["Financials", "Segments", "Cash Flow", "Guidance"]
+    metric_id: str
+    value_coord: str
+    unit: BiUnitCode = "USD_M"
+    value_multiplier: float | int = 1
+    yoy_coord: str | None = None
+    default_audit_state: Literal["PASS", "DERIVED", "EXPLAINED"] = "PASS"
+    check_ids: tuple[str, ...] = ()
+    primary_citation: CitedNumber | CitedText | None = None
+    context_citation: CitedNumber | CitedText | None = None
+
+
+def _slugify_metric_id(raw: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", raw.lower()).strip("_")
+
+
+def _sheet_cell_ref(sheet_name: str, coord: str) -> str:
+    if " " in sheet_name or "-" in sheet_name:
+        escaped = sheet_name.replace("'", "''")
+        return f"'{escaped}'!{coord}"
+    return f"{sheet_name}!{coord}"
+
+
+def _infer_cum_bi_scope(cum_label: str | None, *, is_10q: bool) -> BiPeriodScope:
+    if cum_label:
+        upper = cum_label.upper()
+        if "9M" in upper or "NINE MONTH" in upper:
+            return "9M"
+        if "6M" in upper or "SIX MONTH" in upper:
+            return "6M"
+        if "TTM" in upper or "TRAILING" in upper:
+            return "TTM"
+        if "FY" in upper or "12M" in upper or "FULL" in upper:
+            return "FY"
+    return "9M" if is_10q else "FY"
+
+
+def _infer_q_tag(period_label: str) -> str:
+    upper = period_label.upper()
+    for q in ("Q1", "Q2", "Q3", "Q4"):
+        if q in upper:
+            return q
+    return "Q"
+
+
+def _extract_provenance_meta(
+    primary: CitedNumber | CitedText | None,
+    context: CitedNumber | CitedText | None = None,
+) -> tuple[float | None, int | None, str | None]:
+    """Return `(numerical_confidence, source_page, bbox_coords)` with same-page bbox union when context is provided."""
+    chosen = next(
+        (c for c in (primary, context) if c is not None and c.page is not None and c.bbox is not None),
+        next((c for c in (primary, context) if c is not None and c.page is not None), None),
+    )
+    if chosen is None:
+        return None, None, None
+
+    conf = (
+        primary.numerical_confidence
+        if (primary is not None and primary.numerical_confidence is not None)
+        else (context.numerical_confidence if context is not None else None)
+    )
+    page = chosen.page
+    bbox = chosen.bbox
+
+    if (
+        primary is not None
+        and context is not None
+        and primary.page is not None
+        and context.page == primary.page
+        and primary.bbox is not None
+        and context.bbox is not None
+    ):
+        l1, t1, w1, h1 = primary.bbox
+        l2, t2, w2, h2 = context.bbox
+        x0 = max(0.0, min(l1, l2))
+        y0 = max(0.0, min(t1, t2))
+        x1 = min(1.0, max(l1 + w1, l2 + w2))
+        y1 = min(1.0, max(t1 + h1, t2 + h2))
+        bbox = (x0, y0, max(0.001, x1 - x0), max(0.001, y1 - y0))
+
+    bbox_str = (
+        f"{bbox[0]:.6f},{bbox[1]:.6f},{bbox[2]:.6f},{bbox[3]:.6f}"
+        if bbox is not None
+        else None
+    )
+    return conf, page, bbox_str
 
 NEUTRAL_SHEET_SUBTITLE = (
     "Amounts in USD millions except per-share amounts and share counts as labeled. "
@@ -358,6 +482,7 @@ def _populate_financials_sheet(
     bundles: list[DocumentExtractionBundle],
     *,
     is_master: bool,
+    fact_anchors: list[FactFeedAnchor] | None = None,
 ) -> None:
     headers = [
         "Company",
@@ -393,6 +518,12 @@ def _populate_financials_sheet(
         pcum = fin.prior_year_cumulative
         src = bundle.provenance.source_pdf
         tkr = cls.ticker
+        q_tag = _infer_q_tag(cls.primary_quarter_label)
+        cum_bi_scope = _infer_cum_bi_scope(
+            cls.secondary_cumulative_label,
+            is_10q=(cls.document_type == "form_10_q"),
+        )
+        cum_lbl_display = cls.secondary_cumulative_label or cum_bi_scope
         scope_text = f"{cls.primary_quarter_label} | {cls.secondary_cumulative_label or 'N/A'}"
 
         _write_section_banner(
@@ -421,10 +552,17 @@ def _populate_financials_sheet(
             fmt: str = FMT_CURRENCY,
             bold: bool = False,
             include_diff: bool = True,
+            metric_id: str | None = None,
+            bi_unit: BiUnitCode = "USD_M",
+            value_multiplier: float | int = 1,
+            q_check_ids: tuple[str, ...] = (),
+            cum_check_ids: tuple[str, ...] = (),
             _bundle: DocumentExtractionBundle = bundle,
             _src: str = src,
             _scope_text: str = scope_text,
             _tkr: str = tkr,
+            _cum_bi_scope: BiPeriodScope = cum_bi_scope,
+            _cum_lbl_display: str = cum_lbl_display,
         ) -> int:
             nonlocal row
             r = row
@@ -443,6 +581,43 @@ def _populate_financials_sheet(
             sc.font = FONT_MUTED
             sc.border = BORDER_SUBTOTAL if bold else BORDER_GRID
             _write_citation_link(ws, r, 13, _tkr, q_val, c_val, pq_val, pc_val)
+            if fact_anchors is not None and metric_id is not None:
+                if q_val is not None and q_val.value is not None:
+                    fact_anchors.append(
+                        FactFeedAnchor(
+                            ticker=_tkr,
+                            period_end=_bundle.classification.period_end_date,
+                            fiscal_label=_bundle.classification.primary_quarter_label,
+                            period_scope="3M",
+                            statement_tab="Financials",
+                            metric_id=metric_id,
+                            value_coord=f"E{r}",
+                            unit=bi_unit,
+                            value_multiplier=value_multiplier,
+                            yoy_coord=f"H{r}",
+                            default_audit_state="PASS",
+                            check_ids=q_check_ids,
+                            primary_citation=q_val,
+                        )
+                    )
+                if c_val is not None and c_val.value is not None:
+                    fact_anchors.append(
+                        FactFeedAnchor(
+                            ticker=_tkr,
+                            period_end=_bundle.classification.period_end_date,
+                            fiscal_label=_cum_lbl_display,
+                            period_scope=_cum_bi_scope,
+                            statement_tab="Financials",
+                            metric_id=metric_id,
+                            value_coord=f"I{r}",
+                            unit=bi_unit,
+                            value_multiplier=value_multiplier,
+                            yoy_coord=f"K{r}",
+                            default_audit_state="PASS",
+                            check_ids=cum_check_ids,
+                            primary_citation=c_val,
+                        )
+                    )
             row += 1
             return r
 
@@ -458,10 +633,14 @@ def _populate_financials_sheet(
             c_formula: str,
             pc_formula: str,
             derived_note: str,
+            metric_id: str | None = None,
+            has_cum: bool = True,
             _bundle: DocumentExtractionBundle = bundle,
             _src: str = src,
             _scope_text: str = scope_text,
             _tkr: str = tkr,
+            _cum_bi_scope: BiPeriodScope = cum_bi_scope,
+            _cum_lbl_display: str = cum_lbl_display,
         ) -> int:
             """Write blue cited percentage where explicitly printed in filing; black derived formula otherwise.
             Standardizes `+0.0" pp"` percentage-point change formulas in Col G (quarterly) and Col K (cumulative).
@@ -497,6 +676,36 @@ def _populate_financials_sheet(
             scope_cell.font = FONT_MUTED
             scope_cell.border = BORDER_GRID
             _write_citation_link(ws, r, 13, _tkr, q_cited, c_cited, pq_cited, pc_cited)
+            if fact_anchors is not None and metric_id is not None:
+                fact_anchors.append(
+                    FactFeedAnchor(
+                        ticker=_tkr,
+                        period_end=_bundle.classification.period_end_date,
+                        fiscal_label=_bundle.classification.primary_quarter_label,
+                        period_scope="3M",
+                        statement_tab="Financials",
+                        metric_id=metric_id,
+                        value_coord=f"E{r}",
+                        unit="PCT",
+                        default_audit_state="PASS" if (q_cited is not None and q_cited.value is not None) else "DERIVED",
+                        primary_citation=q_cited,
+                    )
+                )
+                if has_cum and _bundle.financials.cumulative_period is not None:
+                    fact_anchors.append(
+                        FactFeedAnchor(
+                            ticker=_tkr,
+                            period_end=_bundle.classification.period_end_date,
+                            fiscal_label=_cum_lbl_display,
+                            period_scope=_cum_bi_scope,
+                            statement_tab="Financials",
+                            metric_id=metric_id,
+                            value_coord=f"I{r}",
+                            unit="PCT",
+                            default_audit_state="PASS" if (c_cited is not None and c_cited.value is not None) else "DERIVED",
+                            primary_citation=c_cited,
+                        )
+                    )
             row += 1
             return r
 
@@ -509,6 +718,9 @@ def _populate_financials_sheet(
                 pq.product_net_sales,
                 cum.product_net_sales if cum else None,
                 pcum.product_net_sales if pcum else None,
+                metric_id="product_net_sales",
+                q_check_ids=(f"{tkr}_REV_COMPONENTS_{q_tag}",),
+                cum_check_ids=(f"{tkr}_REV_COMPONENTS_FY",),
             )
         if cq.service_net_sales.value is not None or pq.service_net_sales.value is not None:
             serv_sales_row = add_pnl_cited_row(
@@ -517,6 +729,9 @@ def _populate_financials_sheet(
                 pq.service_net_sales,
                 cum.service_net_sales if cum else None,
                 pcum.service_net_sales if pcum else None,
+                metric_id="service_net_sales",
+                q_check_ids=(f"{tkr}_REV_COMPONENTS_{q_tag}",),
+                cum_check_ids=(f"{tkr}_REV_COMPONENTS_FY",),
             )
 
         rev_row = add_pnl_cited_row(
@@ -526,6 +741,9 @@ def _populate_financials_sheet(
             cum.total_net_sales if cum else None,
             pcum.total_net_sales if pcum else None,
             bold=True,
+            metric_id="total_net_sales",
+            q_check_ids=(f"{tkr}_REV_COMPONENTS_{q_tag}", f"{tkr}_SEG_SALES_SUM_{q_tag}"),
+            cum_check_ids=(f"{tkr}_REV_COMPONENTS_FY", f"{tkr}_SEG_SALES_SUM_{cum_bi_scope}"),
         )
 
         # Constant-Currency (Ex-FX) Net Sales block (YoY % + FX $ impact + Implied Constant-Currency Sales)
@@ -626,6 +844,7 @@ def _populate_financials_sheet(
                 pq.product_cost_of_sales,
                 cum.product_cost_of_sales if cum else None,
                 pcum.product_cost_of_sales if pcum else None,
+                metric_id="product_cost_of_sales",
             )
         if cq.service_cost_of_sales.value is not None or pq.service_cost_of_sales.value is not None:
             add_pnl_cited_row(
@@ -634,6 +853,7 @@ def _populate_financials_sheet(
                 pq.service_cost_of_sales,
                 cum.service_cost_of_sales if cum else None,
                 pcum.service_cost_of_sales if pcum else None,
+                metric_id="service_cost_of_sales",
             )
 
         cos_row = add_pnl_cited_row(
@@ -642,6 +862,7 @@ def _populate_financials_sheet(
             pq.cost_of_sales_total,
             cum.cost_of_sales_total if cum else None,
             pcum.cost_of_sales_total if pcum else None,
+            metric_id="cost_of_sales",
         )
 
         if cq.gross_margin_dollars.value is not None:
@@ -652,6 +873,8 @@ def _populate_financials_sheet(
                 cum.gross_margin_dollars if cum else None,
                 pcum.gross_margin_dollars if pcum else None,
                 bold=True,
+                metric_id="gross_margin",
+                q_check_ids=(f"{tkr}_GROSS_MARGIN_{q_tag}",),
             )
         else:
             gm_row = row
@@ -668,6 +891,36 @@ def _populate_financials_sheet(
             ws.cell(row=gm_row, column=12, value=f"{scope_text} (Derived)").font = FONT_MUTED
             ws.cell(row=gm_row, column=12).border = BORDER_SUBTOTAL
             _write_citation_link(ws, gm_row, 13, tkr)
+            if fact_anchors is not None:
+                fact_anchors.append(
+                    FactFeedAnchor(
+                        ticker=tkr,
+                        period_end=cls.period_end_date,
+                        fiscal_label=cls.primary_quarter_label,
+                        period_scope="3M",
+                        statement_tab="Financials",
+                        metric_id="implied_gross_profit",
+                        value_coord=f"E{gm_row}",
+                        unit="USD_M",
+                        yoy_coord=f"H{gm_row}",
+                        default_audit_state="DERIVED",
+                    )
+                )
+                if cum is not None and cum.total_net_sales.value is not None:
+                    fact_anchors.append(
+                        FactFeedAnchor(
+                            ticker=tkr,
+                            period_end=cls.period_end_date,
+                            fiscal_label=cum_lbl_display,
+                            period_scope=cum_bi_scope,
+                            statement_tab="Financials",
+                            metric_id="implied_gross_profit",
+                            value_coord=f"I{gm_row}",
+                            unit="USD_M",
+                            yoy_coord=f"K{gm_row}",
+                            default_audit_state="DERIVED",
+                        )
+                    )
             row += 1
 
         # Gross Margin % (blue cited literal when printed in MD&A, else black derived formula)
@@ -682,6 +935,7 @@ def _populate_financials_sheet(
             c_formula=f'=IFERROR(I{gm_row}/I{rev_row},"")',
             pc_formula=f'=IFERROR(J{gm_row}/J{rev_row},"")',
             derived_note="Derived (=Gross Margin / Net Sales)",
+            metric_id="gross_margin_pct",
         )
 
         # Disclosed MD&A Products & Services Gross Margin ($M and %) when present (e.g., Apple p. 19)
@@ -744,6 +998,7 @@ def _populate_financials_sheet(
                 pq_map.get(key),
                 cum_map.get(key),
                 pcum_map.get(key),
+                metric_id=f"opex_{_slugify_metric_id(item.line_label)}",
             )
 
         tot_opex_label = (
@@ -758,6 +1013,8 @@ def _populate_financials_sheet(
             cum.total_operating_expenses if cum else None,
             pcum.total_operating_expenses if pcum else None,
             bold=True,
+            metric_id="total_operating_expenses",
+            q_check_ids=(f"{tkr}_OPEX_SUM_{q_tag}",),
         )
 
         opinc_row = add_pnl_cited_row(
@@ -767,6 +1024,8 @@ def _populate_financials_sheet(
             cum.operating_income if cum else None,
             pcum.operating_income if pcum else None,
             bold=True,
+            metric_id="operating_income",
+            q_check_ids=(f"{tkr}_OPINC_IDENTITY_{q_tag}", f"{tkr}_OPINC_AND_PRETAX_{q_tag}"),
         )
 
         # Operating Margin % (blue cited literal when printed on Amazon p. 10, else black derived formula)
@@ -781,6 +1040,7 @@ def _populate_financials_sheet(
             c_formula=f'=IFERROR(I{opinc_row}/I{rev_row},"")',
             pc_formula=f'=IFERROR(J{opinc_row}/J{rev_row},"")',
             derived_note="Derived (=Operating Income / Net Sales)",
+            metric_id="operating_margin_pct",
         )
 
         # Constant-Currency (Ex-FX) Operating Income block (Amazon p. 10)
@@ -874,6 +1134,7 @@ def _populate_financials_sheet(
             pq.total_non_operating_income_expense,
             cum.total_non_operating_income_expense if cum else None,
             pcum.total_non_operating_income_expense if pcum else None,
+            metric_id="non_operating_income_expense",
         )
         pretax_row = add_pnl_cited_row(
             "Income Before Income Taxes",
@@ -882,6 +1143,8 @@ def _populate_financials_sheet(
             cum.pretax_income if cum else None,
             pcum.pretax_income if pcum else None,
             bold=True,
+            metric_id="pretax_income",
+            q_check_ids=(f"{tkr}_OPINC_AND_PRETAX_{q_tag}",),
         )
 
         # Normalized Provision for Income Taxes (positive = tax expense, negative = tax benefit)
@@ -891,6 +1154,9 @@ def _populate_financials_sheet(
             normalize_tax_provision_sign(pq),
             normalize_tax_provision_sign(cum),
             normalize_tax_provision_sign(pcum),
+            metric_id="income_tax_provision",
+            q_check_ids=(f"{tkr}_NET_INCOME_BRIDGE_{q_tag}",),
+            cum_check_ids=(f"{tkr}_NET_INCOME_BRIDGE_{cum_bi_scope}",),
         )
 
         # Disclosed Equity-method investment activity, net of tax (between Tax Provision and Net Income)
@@ -904,6 +1170,7 @@ def _populate_financials_sheet(
                 pq.equity_method_investment_net,
                 cum.equity_method_investment_net if cum else None,
                 pcum.equity_method_investment_net if pcum else None,
+                metric_id="equity_method_investment_net",
             )
 
         add_pnl_cited_row(
@@ -913,6 +1180,9 @@ def _populate_financials_sheet(
             cum.net_income if cum else None,
             pcum.net_income if pcum else None,
             bold=True,
+            metric_id="net_income",
+            q_check_ids=(f"{tkr}_NET_INCOME_BRIDGE_{q_tag}",),
+            cum_check_ids=(f"{tkr}_NET_INCOME_BRIDGE_{cum_bi_scope}",),
         )
 
         # Effective Tax Rate % (blue cited literal when printed on Apple p. 20, else black derived formula)
@@ -927,6 +1197,7 @@ def _populate_financials_sheet(
             c_formula=f'=IFERROR(I{tax_row}/I{pretax_row},"")',
             pc_formula=f'=IFERROR(J{tax_row}/J{pretax_row},"")',
             derived_note="Derived (=Tax Provision / Pre-Tax Income)",
+            metric_id="effective_tax_rate_pct",
         )
 
         add_pnl_cited_row(
@@ -937,6 +1208,8 @@ def _populate_financials_sheet(
             pcum.eps_basic if pcum else None,
             unit="$/sh",
             fmt=FMT_EPS,
+            metric_id="eps_basic",
+            bi_unit="USD_PER_SHARE",
         )
         add_pnl_cited_row(
             "Diluted EPS",
@@ -947,6 +1220,9 @@ def _populate_financials_sheet(
             unit="$/sh",
             fmt=FMT_EPS,
             bold=True,
+            metric_id="eps_diluted",
+            bi_unit="USD_PER_SHARE",
+            q_check_ids=(f"{tkr}_EPS_RECONCILIATION_{q_tag}",),
         )
 
         if is_master and fin.shares_unit == "thousands":
@@ -968,9 +1244,21 @@ def _populate_financials_sheet(
                 unit="thousands",
                 fmt=FMT_SHARES,
             )
-            for norm_label, src_r in (
-                ("Weighted-Average Basic Shares (millions)", raw_basic_row),
-                ("Weighted-Average Diluted Shares (millions)", raw_dil_row),
+            for norm_label, src_r, m_id, q_c_obj, c_c_obj in (
+                (
+                    "Weighted-Average Basic Shares (millions)",
+                    raw_basic_row,
+                    "weighted_avg_shares_basic_millions",
+                    cq.weighted_avg_shares_basic,
+                    cum.weighted_avg_shares_basic if cum else None,
+                ),
+                (
+                    "Weighted-Average Diluted Shares (millions)",
+                    raw_dil_row,
+                    "weighted_avg_shares_diluted_millions",
+                    cq.weighted_avg_shares_diluted,
+                    cum.weighted_avg_shares_diluted if cum else None,
+                ),
             ):
                 nr = row
                 _write_meta_prefix(ws, nr, bundle, norm_label, "millions")
@@ -984,8 +1272,42 @@ def _populate_financials_sheet(
                 ws.cell(row=nr, column=12, value=f"{scope_text} (Normalized = thousands / 1,000)").font = FONT_MUTED
                 ws.cell(row=nr, column=12).border = BORDER_GRID
                 _write_citation_link(ws, nr, 13, tkr)
+                if fact_anchors is not None:
+                    if q_c_obj is not None and q_c_obj.value is not None:
+                        fact_anchors.append(
+                            FactFeedAnchor(
+                                ticker=tkr,
+                                period_end=cls.period_end_date,
+                                fiscal_label=cls.primary_quarter_label,
+                                period_scope="3M",
+                                statement_tab="Financials",
+                                metric_id=m_id,
+                                value_coord=f"E{nr}",
+                                unit="SHARES_M",
+                                yoy_coord=f"H{nr}",
+                                default_audit_state="DERIVED",
+                                primary_citation=q_c_obj,
+                            )
+                        )
+                    if c_c_obj is not None and c_c_obj.value is not None:
+                        fact_anchors.append(
+                            FactFeedAnchor(
+                                ticker=tkr,
+                                period_end=cls.period_end_date,
+                                fiscal_label=cum_lbl_display,
+                                period_scope=cum_bi_scope,
+                                statement_tab="Financials",
+                                metric_id=m_id,
+                                value_coord=f"I{nr}",
+                                unit="SHARES_M",
+                                yoy_coord=f"K{nr}",
+                                default_audit_state="DERIVED",
+                                primary_citation=c_c_obj,
+                            )
+                        )
                 row += 1
         else:
+            share_mult = 0.001 if fin.shares_unit == "thousands" else 1
             add_pnl_cited_row(
                 f"Weighted-Average Basic Shares ({fin.shares_unit})",
                 cq.weighted_avg_shares_basic,
@@ -994,6 +1316,9 @@ def _populate_financials_sheet(
                 pcum.weighted_avg_shares_basic if pcum else None,
                 unit=fin.shares_unit,
                 fmt=FMT_SHARES,
+                metric_id="weighted_avg_shares_basic_millions",
+                bi_unit="SHARES_M",
+                value_multiplier=share_mult,
             )
             add_pnl_cited_row(
                 f"Weighted-Average Diluted Shares ({fin.shares_unit})",
@@ -1003,6 +1328,9 @@ def _populate_financials_sheet(
                 pcum.weighted_avg_shares_diluted if pcum else None,
                 unit=fin.shares_unit,
                 fmt=FMT_SHARES,
+                metric_id="weighted_avg_shares_diluted_millions",
+                bi_unit="SHARES_M",
+                value_multiplier=share_mult,
             )
 
         # Bottom block: Key Business Metrics
@@ -1021,6 +1349,7 @@ def _populate_financials_sheet(
             pq.stock_based_compensation_expense,
             cum.stock_based_compensation_expense if cum else None,
             pcum.stock_based_compensation_expense if pcum else None,
+            metric_id="stock_based_compensation",
         )
         add_pct_rate_row(
             "Stock-Based Compensation (% of Net Sales)",
@@ -1033,6 +1362,7 @@ def _populate_financials_sheet(
             c_formula=f'=IFERROR(I{sbc_row}/I{rev_row},"")',
             pc_formula=f'=IFERROR(J{sbc_row}/J{rev_row},"")',
             derived_note="Derived (=SBC / Net Sales)",
+            metric_id="stock_based_compensation_pct",
         )
 
         unit_fmt_map = {
@@ -1128,6 +1458,55 @@ def _populate_financials_sheet(
                 ws.cell(row=r, column=12, value=kpi_scope).font = FONT_MUTED
                 ws.cell(row=r, column=12).border = BORDER_GRID
                 _write_citation_link(ws, r, 13, tkr, kpi.value, kpi.cum_value, kpi.yoy_pct_disclosed)
+            if fact_anchors is not None:
+                kpi_bi_unit_map: dict[str, tuple[BiUnitCode, float | int]] = {
+                    "usd_millions": ("USD_M", 1),
+                    "usd_billions": ("USD_M", 1000),
+                    "usd_per_share": ("USD_PER_SHARE", 1),
+                    "shares_thousands": ("SHARES_M", 0.001),
+                    "shares_millions": ("SHARES_M", 1),
+                    "percent": ("PCT", 1),
+                    "count": ("COUNT", 1),
+                }
+                k_slug = f"kpi_{_slugify_metric_id(kpi.metric_name)}"
+                k_bi_unit, k_mult = kpi_bi_unit_map.get(kpi.unit, ("USD_M", 1))
+                k_scope: BiPeriodScope = "POINT_IN_TIME" if kpi.period_scope == "POINT_IN_TIME" else "3M"
+                k_label = f"As of {cls.period_end_date}" if k_scope == "POINT_IN_TIME" else cls.primary_quarter_label
+                if is_yoy_only:
+                    yoy_c = kpi.yoy_pct_disclosed if kpi.yoy_pct_disclosed.value is not None else kpi.value
+                    if yoy_c.value is not None:
+                        fact_anchors.append(
+                            FactFeedAnchor(
+                                ticker=tkr,
+                                period_end=cls.period_end_date,
+                                fiscal_label=k_label,
+                                period_scope=k_scope,
+                                statement_tab="Financials",
+                                metric_id=k_slug,
+                                value_coord=f"H{r}",
+                                unit="PCT",
+                                yoy_coord=f"H{r}",
+                                default_audit_state="PASS",
+                                primary_citation=yoy_c,
+                            )
+                        )
+                elif kpi.value.value is not None:
+                    fact_anchors.append(
+                        FactFeedAnchor(
+                            ticker=tkr,
+                            period_end=cls.period_end_date,
+                            fiscal_label=k_label,
+                            period_scope=k_scope,
+                            statement_tab="Financials",
+                            metric_id=k_slug,
+                            value_coord=f"E{r}",
+                            unit="PCT" if is_ratio_pct else k_bi_unit,
+                            value_multiplier=1 if is_ratio_pct else k_mult,
+                            yoy_coord=None if is_ratio_pct else f"H{r}",
+                            default_audit_state="PASS",
+                            primary_citation=kpi.value,
+                        )
+                    )
             row += 1
 
         for hl in fin.qualitative_highlights:
@@ -1191,6 +1570,7 @@ def _populate_segments_sheet(
     bundles: list[DocumentExtractionBundle],
     *,
     is_master: bool,
+    fact_anchors: list[FactFeedAnchor] | None = None,
 ) -> None:
     headers = [
         "Company",
@@ -1231,6 +1611,11 @@ def _populate_segments_sheet(
         seg = bundle.segments
         src = bundle.provenance.source_pdf
         tkr = cls.ticker
+        q_tag = _infer_q_tag(cls.primary_quarter_label)
+        cum_bi_scope = _infer_cum_bi_scope(
+            cls.secondary_cumulative_label,
+            is_10q=(cls.document_type == "form_10_q"),
+        )
         cum_lbl = cls.secondary_cumulative_label or "Cumulative"
         pcum_lbl = cls.prior_year_cumulative_label or "Prior Cumulative"
 
@@ -1304,6 +1689,108 @@ def _populate_segments_sheet(
                 _write_formula(ws, r, 20, f'=IFERROR(Q{r}/N{r},"")', number_format=FMT_PERCENT)
 
             _write_citation_link(ws, r, cit_col, tkr, s.q_net_sales, s.q_operating_income, s.cum_net_sales)
+            if fact_anchors is not None:
+                seg_slug = _slugify_metric_id(s.segment_name)
+                if s.q_net_sales.value is not None:
+                    fact_anchors.append(
+                        FactFeedAnchor(
+                            ticker=tkr,
+                            period_end=cls.period_end_date,
+                            fiscal_label=cls.primary_quarter_label,
+                            period_scope="3M",
+                            statement_tab="Segments",
+                            metric_id=f"segment_{seg_slug}_net_sales",
+                            value_coord=f"E{r}",
+                            unit="USD_M",
+                            yoy_coord=f"G{r}",
+                            default_audit_state="PASS",
+                            check_ids=(f"{tkr}_SEG_SALES_SUM_{q_tag}",),
+                            primary_citation=s.q_net_sales,
+                        )
+                    )
+                    fact_anchors.append(
+                        FactFeedAnchor(
+                            ticker=tkr,
+                            period_end=cls.period_end_date,
+                            fiscal_label=cls.primary_quarter_label,
+                            period_scope="3M",
+                            statement_tab="Segments",
+                            metric_id=f"segment_{seg_slug}_sales_mix_pct",
+                            value_coord=f"H{r}",
+                            unit="PCT",
+                            default_audit_state="DERIVED",
+                            primary_citation=s.q_net_sales,
+                        )
+                    )
+                if s.q_operating_income.value is not None:
+                    fact_anchors.append(
+                        FactFeedAnchor(
+                            ticker=tkr,
+                            period_end=cls.period_end_date,
+                            fiscal_label=cls.primary_quarter_label,
+                            period_scope="3M",
+                            statement_tab="Segments",
+                            metric_id=f"segment_{seg_slug}_operating_income",
+                            value_coord=f"I{r}",
+                            unit="USD_M",
+                            yoy_coord=f"K{r}",
+                            default_audit_state="PASS",
+                            check_ids=(f"{tkr}_SEG_OPINC_SUM_{q_tag}", f"{tkr}_SEG_OPINC_BRIDGE_{q_tag}"),
+                            primary_citation=s.q_operating_income,
+                        )
+                    )
+                    fact_anchors.append(
+                        FactFeedAnchor(
+                            ticker=tkr,
+                            period_end=cls.period_end_date,
+                            fiscal_label=cls.primary_quarter_label,
+                            period_scope="3M",
+                            statement_tab="Segments",
+                            metric_id=f"segment_{seg_slug}_operating_margin_pct",
+                            value_coord=f"L{r}",
+                            unit="PCT",
+                            default_audit_state="PASS"
+                            if s.q_disclosed_operating_margin_pct.value is not None
+                            else "DERIVED",
+                            primary_citation=s.q_disclosed_operating_margin_pct
+                            if s.q_disclosed_operating_margin_pct.value is not None
+                            else s.q_operating_income,
+                        )
+                    )
+                if s.cum_net_sales.value is not None:
+                    fact_anchors.append(
+                        FactFeedAnchor(
+                            ticker=tkr,
+                            period_end=cls.period_end_date,
+                            fiscal_label=cum_lbl,
+                            period_scope=cum_bi_scope,
+                            statement_tab="Segments",
+                            metric_id=f"segment_{seg_slug}_net_sales",
+                            value_coord=f"N{r}",
+                            unit="USD_M",
+                            yoy_coord=f"P{r}",
+                            default_audit_state="PASS",
+                            check_ids=(f"{tkr}_SEG_SALES_SUM_{cum_bi_scope}",),
+                            primary_citation=s.cum_net_sales,
+                        )
+                    )
+                if s.cum_operating_income.value is not None:
+                    fact_anchors.append(
+                        FactFeedAnchor(
+                            ticker=tkr,
+                            period_end=cls.period_end_date,
+                            fiscal_label=cum_lbl,
+                            period_scope=cum_bi_scope,
+                            statement_tab="Segments",
+                            metric_id=f"segment_{seg_slug}_operating_income",
+                            value_coord=f"Q{r}",
+                            unit="USD_M",
+                            yoy_coord=f"S{r}",
+                            default_audit_state="PASS",
+                            check_ids=(f"{tkr}_SEG_OPINC_SUM_{cum_bi_scope}", f"{tkr}_SEG_OPINC_BRIDGE_{cum_bi_scope}"),
+                            primary_citation=s.cum_operating_income,
+                        )
+                    )
             row += 1
 
         last_seg_row = row - 1
@@ -1391,6 +1878,42 @@ def _populate_segments_sheet(
                     number_format=FMT_PERCENT,
                 )
                 _write_citation_link(ws, r, cit_col, tkr, rec.q_amount, rec.cum_amount)
+                if fact_anchors is not None:
+                    rec_slug = _slugify_metric_id(rec.label)
+                    if rec.q_amount.value is not None:
+                        fact_anchors.append(
+                            FactFeedAnchor(
+                                ticker=tkr,
+                                period_end=cls.period_end_date,
+                                fiscal_label=cls.primary_quarter_label,
+                                period_scope="3M",
+                                statement_tab="Segments",
+                                metric_id=f"segment_reconciling_{rec_slug}",
+                                value_coord=f"I{r}",
+                                unit="USD_M",
+                                yoy_coord=f"K{r}",
+                                default_audit_state="EXPLAINED",
+                                check_ids=(f"{tkr}_SEG_OPINC_BRIDGE_{q_tag}",),
+                                primary_citation=rec.q_amount,
+                            )
+                        )
+                    if rec.cum_amount.value is not None:
+                        fact_anchors.append(
+                            FactFeedAnchor(
+                                ticker=tkr,
+                                period_end=cls.period_end_date,
+                                fiscal_label=cum_lbl,
+                                period_scope=cum_bi_scope,
+                                statement_tab="Segments",
+                                metric_id=f"segment_reconciling_{rec_slug}",
+                                value_coord=f"Q{r}",
+                                unit="USD_M",
+                                yoy_coord=f"S{r}",
+                                default_audit_state="EXPLAINED",
+                                check_ids=(f"{tkr}_SEG_OPINC_BRIDGE_{cum_bi_scope}",),
+                                primary_citation=rec.cum_amount,
+                            )
+                        )
                 row += 1
             last_rec_row = row - 1
 
@@ -1530,6 +2053,41 @@ def _populate_segments_sheet(
                 _write_cited_number(ws, r, 15, cat.cum_prior_net_sales, source_pdf=src)
                 _write_formula(ws, r, 16, _yoy_pct_formula(f"N{r}", f"O{r}"), number_format=FMT_PERCENT)
                 _write_citation_link(ws, r, cit_col, tkr, cat.q_net_sales, cat.cum_net_sales)
+                if fact_anchors is not None:
+                    cat_slug = _slugify_metric_id(cat.category_name)
+                    if cat.q_net_sales.value is not None:
+                        fact_anchors.append(
+                            FactFeedAnchor(
+                                ticker=tkr,
+                                period_end=cls.period_end_date,
+                                fiscal_label=cls.primary_quarter_label,
+                                period_scope="3M",
+                                statement_tab="Segments",
+                                metric_id=f"category_{cat_slug}_net_sales",
+                                value_coord=f"E{r}",
+                                unit="USD_M",
+                                yoy_coord=f"G{r}",
+                                default_audit_state="PASS",
+                                check_ids=(f"{tkr}_CATEGORY_SALES_SUM_{q_tag}",),
+                                primary_citation=cat.q_net_sales,
+                            )
+                        )
+                    if cat.cum_net_sales.value is not None:
+                        fact_anchors.append(
+                            FactFeedAnchor(
+                                ticker=tkr,
+                                period_end=cls.period_end_date,
+                                fiscal_label=cum_lbl,
+                                period_scope=cum_bi_scope,
+                                statement_tab="Segments",
+                                metric_id=f"category_{cat_slug}_net_sales",
+                                value_coord=f"N{r}",
+                                unit="USD_M",
+                                yoy_coord=f"P{r}",
+                                default_audit_state="PASS",
+                                primary_citation=cat.cum_net_sales,
+                            )
+                        )
                 row += 1
             last_cat_row = row - 1
 
@@ -1603,6 +2161,7 @@ def _populate_cash_flow_sheet(
     bundles: list[DocumentExtractionBundle],
     *,
     is_master: bool,
+    fact_anchors: list[FactFeedAnchor] | None = None,
 ) -> None:
     headers = [
         "Company",
@@ -1633,6 +2192,11 @@ def _populate_cash_flow_sheet(
         cf = bundle.cash_flow
         src = bundle.provenance.source_pdf
         tkr = cls.ticker
+        q_tag = _infer_q_tag(cls.primary_quarter_label)
+        cum_bi_scope = _infer_cum_bi_scope(
+            cls.secondary_cumulative_label or cf.cumulative_period_scope,
+            is_10q=(cls.document_type == "form_10_q"),
+        )
         cum_lbl = cls.secondary_cumulative_label or cf.cumulative_period_scope
         pcum_lbl = cls.prior_year_cumulative_label or "Prior Cumulative"
         prior_bs_date = cf.bs_prior_period_date or (
@@ -1668,9 +2232,20 @@ def _populate_cash_flow_sheet(
             unit: str = "$M",
             fmt: str = FMT_CURRENCY,
             bold: bool = False,
+            metric_id: str | None = None,
+            bi_unit: BiUnitCode = "USD_M",
+            value_multiplier: float | int = 1,
+            cum_scope_override: BiPeriodScope | None = None,
+            cum_label_override: str | None = None,
+            default_audit_state: Literal["PASS", "DERIVED", "EXPLAINED"] = "PASS",
+            q_check_ids: tuple[str, ...] = (),
+            cum_check_ids: tuple[str, ...] = (),
+            context_citation: CitedNumber | CitedText | None = None,
             _bundle: DocumentExtractionBundle = bundle,
             _src: str = src,
             _tkr: str = tkr,
+            _cum_bi_scope: BiPeriodScope = cum_bi_scope,
+            _cum_lbl: str = cum_lbl,
         ) -> int:
             nonlocal row
             r = row
@@ -1695,6 +2270,45 @@ def _populate_cash_flow_sheet(
             sc.font = FONT_MUTED
             sc.border = BORDER_SUBTOTAL if bold else BORDER_GRID
             _write_citation_link(ws, r, 12, _tkr, c_v, q_v, pc_v, pq_v)
+            if fact_anchors is not None and metric_id is not None:
+                if q_v is not None and q_v.value is not None:
+                    fact_anchors.append(
+                        FactFeedAnchor(
+                            ticker=_tkr,
+                            period_end=_bundle.classification.period_end_date,
+                            fiscal_label=_bundle.classification.primary_quarter_label,
+                            period_scope="3M",
+                            statement_tab="Cash Flow",
+                            metric_id=metric_id,
+                            value_coord=f"E{r}",
+                            unit=bi_unit,
+                            value_multiplier=value_multiplier,
+                            yoy_coord=f"G{r}",
+                            default_audit_state=default_audit_state,
+                            check_ids=q_check_ids,
+                            primary_citation=q_v,
+                            context_citation=context_citation,
+                        )
+                    )
+                if c_v is not None and c_v.value is not None:
+                    fact_anchors.append(
+                        FactFeedAnchor(
+                            ticker=_tkr,
+                            period_end=_bundle.classification.period_end_date,
+                            fiscal_label=cum_label_override or _cum_lbl,
+                            period_scope=cum_scope_override or _cum_bi_scope,
+                            statement_tab="Cash Flow",
+                            metric_id=metric_id,
+                            value_coord=f"H{r}",
+                            unit=bi_unit,
+                            value_multiplier=value_multiplier,
+                            yoy_coord=f"J{r}" if (pc_v is not None and pc_v.value is not None) else None,
+                            default_audit_state=default_audit_state,
+                            check_ids=cum_check_ids,
+                            primary_citation=c_v,
+                            context_citation=context_citation,
+                        )
+                    )
             row += 1
             return r
 
@@ -1708,6 +2322,8 @@ def _populate_cash_flow_sheet(
             if cf.has_quarterly_cash_flow_column
             else f"{cum_lbl} Only (3M Omitted in 10-Q)",
             bold=True,
+            metric_id="operating_cash_flow",
+            cum_check_ids=(f"{tkr}_TTM_FCF_IDENTITY", f"{tkr}_9M_FCF_DERIVED"),
         )
 
         capex_row = add_cf_row(
@@ -1719,6 +2335,7 @@ def _populate_cash_flow_sheet(
             f"{cls.primary_quarter_label} & {cum_lbl}"
             if cf.has_quarterly_cash_flow_column
             else f"{cum_lbl} Only (3M Omitted in 10-Q)",
+            metric_id="gross_capex",
         )
 
         proc_row: int | None = None
@@ -1733,6 +2350,7 @@ def _populate_cash_flow_sheet(
                 cf.cum_ppe_sales_and_incentives_proceeds,
                 cf.cum_prior_ppe_sales_and_incentives_proceeds,
                 f"{cls.primary_quarter_label} & {cum_lbl}",
+                metric_id="ppe_sales_proceeds",
             )
 
         # Derived Net CapEx row across all 4 periods (E, F, H, I)
@@ -1768,6 +2386,41 @@ def _populate_cash_flow_sheet(
         ws.cell(row=net_capex_row, column=11, value="Derived (=Gross CapEx - Proceeds)").font = FONT_MUTED
         ws.cell(row=net_capex_row, column=11).border = BORDER_GRID
         _write_citation_link(ws, net_capex_row, 12, tkr, cf.net_capex_disclosed_ttm, cf.prior_net_capex_disclosed_ttm)
+        if fact_anchors is not None:
+            if cf.has_quarterly_cash_flow_column and cf.q_gross_capex_ppe_purchases.value is not None:
+                fact_anchors.append(
+                    FactFeedAnchor(
+                        ticker=tkr,
+                        period_end=cls.period_end_date,
+                        fiscal_label=cls.primary_quarter_label,
+                        period_scope="3M",
+                        statement_tab="Cash Flow",
+                        metric_id="net_capex",
+                        value_coord=f"E{net_capex_row}",
+                        unit="USD_M",
+                        yoy_coord=f"G{net_capex_row}",
+                        default_audit_state="DERIVED",
+                        primary_citation=cf.q_gross_capex_ppe_purchases,
+                    )
+                )
+            if cf.cum_gross_capex_ppe_purchases.value is not None:
+                fact_anchors.append(
+                    FactFeedAnchor(
+                        ticker=tkr,
+                        period_end=cls.period_end_date,
+                        fiscal_label=cum_lbl,
+                        period_scope=cum_bi_scope,
+                        statement_tab="Cash Flow",
+                        metric_id="net_capex",
+                        value_coord=f"H{net_capex_row}",
+                        unit="USD_M",
+                        yoy_coord=f"J{net_capex_row}",
+                        default_audit_state="DERIVED",
+                        primary_citation=cf.net_capex_disclosed_ttm
+                        if cf.net_capex_disclosed_ttm.value is not None
+                        else cf.cum_gross_capex_ppe_purchases,
+                    )
+                )
         row += 1
 
         # Derived Free Cash Flow row across all 4 periods (=OCF - Net CapEx)
@@ -1833,10 +2486,50 @@ def _populate_cash_flow_sheet(
         ).font = FONT_MUTED
         ws.cell(row=derived_fcf_row, column=11).border = BORDER_SUBTOTAL
         _write_citation_link(ws, derived_fcf_row, 12, tkr)
+        if fact_anchors is not None:
+            if cf.has_quarterly_cash_flow_column and cf.q_operating_cash_flow.value is not None:
+                fact_anchors.append(
+                    FactFeedAnchor(
+                        ticker=tkr,
+                        period_end=cls.period_end_date,
+                        fiscal_label=cls.primary_quarter_label,
+                        period_scope="3M",
+                        statement_tab="Cash Flow",
+                        metric_id="free_cash_flow_derived",
+                        value_coord=f"E{derived_fcf_row}",
+                        unit="USD_M",
+                        yoy_coord=f"G{derived_fcf_row}",
+                        default_audit_state="DERIVED",
+                        check_ids=(f"{tkr}_{q_tag}_FCF_DERIVED",),
+                        primary_citation=cf.q_operating_cash_flow,
+                    )
+                )
+            if cf.cum_operating_cash_flow.value is not None:
+                fact_anchors.append(
+                    FactFeedAnchor(
+                        ticker=tkr,
+                        period_end=cls.period_end_date,
+                        fiscal_label=cum_lbl,
+                        period_scope=cum_bi_scope,
+                        statement_tab="Cash Flow",
+                        metric_id="free_cash_flow_derived",
+                        value_coord=f"H{derived_fcf_row}",
+                        unit="USD_M",
+                        yoy_coord=f"J{derived_fcf_row}",
+                        default_audit_state="DERIVED",
+                        check_ids=(f"{tkr}_TTM_FCF_IDENTITY", f"{tkr}_9M_FCF_DERIVED"),
+                        primary_citation=cf.cum_operating_cash_flow,
+                    )
+                )
         row += 1
 
         # Disclosed Management FCF Variants (e.g., Amazon's 3 TTM FCF lines)
-        for v in cf.free_cash_flow_variants:
+        for v_idx, v in enumerate(cf.free_cash_flow_variants):
+            v_check = (
+                (f"{tkr}_TTM_FCF_IDENTITY",)
+                if v_idx == 0
+                else (f"{tkr}_FCF_VARIANT_{v_idx + 1}_IDENTITY",)
+            )
             add_cf_row(
                 f"Disclosed {v.variant_name}",
                 None,
@@ -1844,6 +2537,10 @@ def _populate_cash_flow_sheet(
                 v.current_value,
                 v.prior_value,
                 f"Disclosed ({v.period_scope}) — see Notes for verbatim footnote",
+                metric_id=f"disclosed_{_slugify_metric_id(v.variant_name)}",
+                cum_scope_override="TTM",
+                cum_label_override=f"TTM Ended {cls.period_end_date}",
+                cum_check_ids=v_check,
             )
 
         # Financing Cash Flow Outflows & Capital Returns (with full prior-period comparatives)
@@ -1932,6 +2629,7 @@ def _populate_cash_flow_sheet(
         row += 1
 
         cfs_prior_matches_bs_date = cls.document_type != "form_10_q"
+        as_of_lbl = f"As of {cls.period_end_date}"
         cfs_cash_row = add_cf_row(
             "CFS Ending Cash, Cash Equivalents & Restricted Cash",
             None,
@@ -1941,6 +2639,10 @@ def _populate_cash_flow_sheet(
             f"As of {cls.period_end_date} (Includes Restricted Cash per ASC 230)"
             if not cfs_prior_matches_bs_date
             else f"As of {cls.period_end_date} vs. {prior_bs_date} (Includes Restricted Cash per ASC 230)",
+            metric_id="cfs_ending_cash_and_restricted",
+            cum_scope_override="POINT_IN_TIME",
+            cum_label_override=as_of_lbl,
+            cum_check_ids=(f"{tkr}_CASH_RESTRICTED_BRIDGE",),
         )
         bs_cash_row = add_cf_row(
             "Balance Sheet Cash & Cash Equivalents (Unrestricted)",
@@ -1949,6 +2651,10 @@ def _populate_cash_flow_sheet(
             cf.bs_cash_and_cash_equivalents,
             cf.bs_prior_cash_and_cash_equivalents,
             f"Balance Sheet ({bs_delta_label})",
+            metric_id="bs_cash_and_equivalents",
+            cum_scope_override="POINT_IN_TIME",
+            cum_label_override=as_of_lbl,
+            cum_check_ids=(f"{tkr}_BS_IDENTITY",),
         )
 
         # Restricted Cash Bridge formula (=CFS Ending Cash - BS Cash & Equivalents)
@@ -1966,6 +2672,25 @@ def _populate_cash_flow_sheet(
         ws.cell(row=rc_row, column=11, value="Explained GAAP Variance (ASC 230)").font = FONT_MUTED
         ws.cell(row=rc_row, column=11).border = BORDER_GRID
         _write_citation_link(ws, rc_row, 12, tkr)
+        if fact_anchors is not None:
+            fact_anchors.append(
+                FactFeedAnchor(
+                    ticker=tkr,
+                    period_end=cls.period_end_date,
+                    fiscal_label=as_of_lbl,
+                    period_scope="POINT_IN_TIME",
+                    statement_tab="Cash Flow",
+                    metric_id="implied_restricted_cash_asc230",
+                    value_coord=f"H{rc_row}",
+                    unit="USD_M",
+                    yoy_coord=f"J{rc_row}"
+                    if (cfs_prior_matches_bs_date and cf.cfs_prior_ending_cash_and_restricted_cash.value is not None)
+                    else None,
+                    default_audit_state="EXPLAINED",
+                    check_ids=(f"{tkr}_CASH_RESTRICTED_BRIDGE",),
+                    primary_citation=cf.cfs_ending_cash_and_restricted_cash,
+                )
+            )
         row += 1
 
         cur_ms_row = add_cf_row(
@@ -1975,6 +2700,9 @@ def _populate_cash_flow_sheet(
             cf.bs_current_marketable_securities,
             cf.bs_prior_current_marketable_securities,
             f"Balance Sheet ({bs_delta_label})",
+            metric_id="bs_current_marketable_securities",
+            cum_scope_override="POINT_IN_TIME",
+            cum_label_override=as_of_lbl,
         )
         nc_ms_row: int | None = None
         if (
@@ -1988,6 +2716,9 @@ def _populate_cash_flow_sheet(
                 cf.bs_non_current_marketable_securities,
                 cf.bs_prior_non_current_marketable_securities,
                 f"Balance Sheet ({bs_delta_label})",
+                metric_id="bs_non_current_marketable_securities",
+                cum_scope_override="POINT_IN_TIME",
+                cum_label_override=as_of_lbl,
             )
 
         # Gross Cash + Marketable Securities formula across current & prior Balance Sheet dates
@@ -2014,6 +2745,22 @@ def _populate_cash_flow_sheet(
         ws.cell(row=gross_liq_row, column=11, value=f"Derived Sum ({bs_delta_label})").font = FONT_MUTED
         ws.cell(row=gross_liq_row, column=11).border = BORDER_SUBTOTAL
         _write_citation_link(ws, gross_liq_row, 12, tkr)
+        if fact_anchors is not None:
+            fact_anchors.append(
+                FactFeedAnchor(
+                    ticker=tkr,
+                    period_end=cls.period_end_date,
+                    fiscal_label=as_of_lbl,
+                    period_scope="POINT_IN_TIME",
+                    statement_tab="Cash Flow",
+                    metric_id="gross_cash_and_marketable_securities",
+                    value_coord=f"H{gross_liq_row}",
+                    unit="USD_M",
+                    yoy_coord=f"J{gross_liq_row}",
+                    default_audit_state="DERIVED",
+                    primary_citation=cf.bs_cash_and_cash_equivalents,
+                )
+            )
         row += 1
 
         if cf.restricted_marketable_securities_amount.value is not None:
@@ -2024,6 +2771,12 @@ def _populate_cash_flow_sheet(
                 cf.restricted_marketable_securities_amount,
                 cf.prior_restricted_marketable_securities_amount,
                 f"Footnote Restriction (State Aid Escrow — {bs_delta_label})",
+                metric_id="restricted_escrow_securities",
+                cum_scope_override="POINT_IN_TIME",
+                cum_label_override=as_of_lbl,
+                default_audit_state="EXPLAINED",
+                cum_check_ids=(f"{tkr}_LIQUIDITY_RESTRICTED_SECURITIES",),
+                context_citation=cf.restricted_securities_footnote,
             )
             unrestr_row = row
             _write_meta_prefix(
@@ -2050,6 +2803,24 @@ def _populate_cash_flow_sheet(
             ).font = FONT_MUTED
             ws.cell(row=unrestr_row, column=11).border = BORDER_SUBTOTAL
             _write_citation_link(ws, unrestr_row, 12, tkr, cf.restricted_marketable_securities_amount)
+            if fact_anchors is not None:
+                fact_anchors.append(
+                    FactFeedAnchor(
+                        ticker=tkr,
+                        period_end=cls.period_end_date,
+                        fiscal_label=as_of_lbl,
+                        period_scope="POINT_IN_TIME",
+                        statement_tab="Cash Flow",
+                        metric_id="unrestricted_liquidity",
+                        value_coord=f"H{unrestr_row}",
+                        unit="USD_M",
+                        yoy_coord=f"J{unrestr_row}",
+                        default_audit_state="EXPLAINED",
+                        check_ids=(f"{tkr}_LIQUIDITY_RESTRICTED_SECURITIES",),
+                        primary_citation=cf.restricted_marketable_securities_amount,
+                        context_citation=cf.restricted_securities_footnote,
+                    )
+                )
             row += 1
 
         # Comparative Balance Sheet Debt & Lease Obligations
@@ -2061,6 +2832,9 @@ def _populate_cash_flow_sheet(
                 cf.bs_commercial_paper,
                 cf.bs_prior_commercial_paper,
                 f"Balance Sheet ({bs_delta_label})",
+                metric_id="bs_commercial_paper",
+                cum_scope_override="POINT_IN_TIME",
+                cum_label_override=as_of_lbl,
             )
         if cf.bs_current_term_debt.value is not None or cf.bs_prior_current_term_debt.value is not None:
             add_cf_row(
@@ -2070,6 +2844,10 @@ def _populate_cash_flow_sheet(
                 cf.bs_current_term_debt,
                 cf.bs_prior_current_term_debt,
                 f"Balance Sheet ({bs_delta_label})",
+                metric_id="bs_current_term_debt",
+                cum_scope_override="POINT_IN_TIME",
+                cum_label_override=as_of_lbl,
+                cum_check_ids=(f"{tkr}_TERM_DEBT_FOOTNOTE_TIE",),
             )
         add_cf_row(
             "Long-Term / Non-Current Debt (Balance Sheet)",
@@ -2078,6 +2856,10 @@ def _populate_cash_flow_sheet(
             cf.bs_long_term_debt,
             cf.bs_prior_long_term_debt,
             f"Balance Sheet ({bs_delta_label})",
+            metric_id="bs_long_term_debt",
+            cum_scope_override="POINT_IN_TIME",
+            cum_label_override=as_of_lbl,
+            cum_check_ids=(f"{tkr}_TERM_DEBT_FOOTNOTE_TIE",),
         )
         if (
             cf.bs_long_term_lease_liabilities.value is not None
@@ -2090,6 +2872,9 @@ def _populate_cash_flow_sheet(
                 cf.bs_long_term_lease_liabilities,
                 cf.bs_prior_long_term_lease_liabilities,
                 f"Balance Sheet ({bs_delta_label})",
+                metric_id="bs_long_term_lease_liabilities",
+                cum_scope_override="POINT_IN_TIME",
+                cum_label_override=as_of_lbl,
             )
         if cf.off_balance_sheet_purchase_obligations_billions.value is not None:
             add_cf_row(
@@ -2101,6 +2886,11 @@ def _populate_cash_flow_sheet(
                 f"MD&A Contractual Obligations as of {cls.period_end_date} ($B)",
                 unit="$B",
                 fmt='$#,##0.0;($#,##0.0);"-"',
+                metric_id="off_balance_sheet_purchase_obligations",
+                bi_unit="USD_M",
+                value_multiplier=1000,
+                cum_scope_override="POINT_IN_TIME",
+                cum_label_override=as_of_lbl,
             )
 
         row += 2
@@ -2143,6 +2933,7 @@ def _populate_guidance_sheet(
     bundles: list[DocumentExtractionBundle],
     *,
     is_master: bool,
+    fact_anchors: list[FactFeedAnchor] | None = None,
 ) -> None:
     headers = [
         "Company",
@@ -2198,6 +2989,53 @@ def _populate_guidance_sheet(
                 g.revenue_guidance_high,
                 g.prior_period_revenue_benchmark,
             )
+            if fact_anchors is not None:
+                if g.revenue_guidance_low.value is not None:
+                    fact_anchors.append(
+                        FactFeedAnchor(
+                            ticker=tkr,
+                            period_end=cls.period_end_date,
+                            fiscal_label=tgt,
+                            period_scope="FORWARD_3M",
+                            statement_tab="Guidance",
+                            metric_id="revenue_guidance_low",
+                            value_coord=f"F{rev_g_row}",
+                            unit="USD_M",
+                            default_audit_state="PASS",
+                            primary_citation=g.revenue_guidance_low,
+                        )
+                    )
+                if g.revenue_guidance_high.value is not None:
+                    fact_anchors.append(
+                        FactFeedAnchor(
+                            ticker=tkr,
+                            period_end=cls.period_end_date,
+                            fiscal_label=tgt,
+                            period_scope="FORWARD_3M",
+                            statement_tab="Guidance",
+                            metric_id="revenue_guidance_high",
+                            value_coord=f"G{rev_g_row}",
+                            unit="USD_M",
+                            default_audit_state="PASS",
+                            primary_citation=g.revenue_guidance_high,
+                        )
+                    )
+                if g.revenue_guidance_low.value is not None and g.revenue_guidance_high.value is not None:
+                    fact_anchors.append(
+                        FactFeedAnchor(
+                            ticker=tkr,
+                            period_end=cls.period_end_date,
+                            fiscal_label=tgt,
+                            period_scope="FORWARD_3M",
+                            statement_tab="Guidance",
+                            metric_id="revenue_guidance_midpoint",
+                            value_coord=f"H{rev_g_row}",
+                            unit="USD_M",
+                            default_audit_state="DERIVED",
+                            primary_citation=g.revenue_guidance_low,
+                            context_citation=g.revenue_guidance_high,
+                        )
+                    )
             row += 1
 
             # Derived Net Sales YoY Dollar Change Bounds (=Low - Prior Benchmark; =High - Prior Benchmark)
@@ -2246,6 +3084,56 @@ def _populate_guidance_sheet(
                 g.operating_income_guidance_low,
                 g.operating_income_guidance_high,
             )
+            if fact_anchors is not None:
+                if g.operating_income_guidance_low.value is not None:
+                    fact_anchors.append(
+                        FactFeedAnchor(
+                            ticker=tkr,
+                            period_end=cls.period_end_date,
+                            fiscal_label=tgt,
+                            period_scope="FORWARD_3M",
+                            statement_tab="Guidance",
+                            metric_id="operating_income_guidance_low",
+                            value_coord=f"F{op_g_row}",
+                            unit="USD_M",
+                            default_audit_state="PASS",
+                            primary_citation=g.operating_income_guidance_low,
+                        )
+                    )
+                if g.operating_income_guidance_high.value is not None:
+                    fact_anchors.append(
+                        FactFeedAnchor(
+                            ticker=tkr,
+                            period_end=cls.period_end_date,
+                            fiscal_label=tgt,
+                            period_scope="FORWARD_3M",
+                            statement_tab="Guidance",
+                            metric_id="operating_income_guidance_high",
+                            value_coord=f"G{op_g_row}",
+                            unit="USD_M",
+                            default_audit_state="PASS",
+                            primary_citation=g.operating_income_guidance_high,
+                        )
+                    )
+                if (
+                    g.operating_income_guidance_low.value is not None
+                    and g.operating_income_guidance_high.value is not None
+                ):
+                    fact_anchors.append(
+                        FactFeedAnchor(
+                            ticker=tkr,
+                            period_end=cls.period_end_date,
+                            fiscal_label=tgt,
+                            period_scope="FORWARD_3M",
+                            statement_tab="Guidance",
+                            metric_id="operating_income_guidance_midpoint",
+                            value_coord=f"H{op_g_row}",
+                            unit="USD_M",
+                            default_audit_state="DERIVED",
+                            primary_citation=g.operating_income_guidance_low,
+                            context_citation=g.operating_income_guidance_high,
+                        )
+                    )
             row += 1
 
             if g.prior_period_operating_income_benchmark.value is not None:
@@ -2546,11 +3434,181 @@ def _populate_notes_sheet(
     _auto_fit_columns(ws, min_width=14, max_width=58)
 
 
+def _populate_bi_fact_feed_sheet(
+    ws: Worksheet,
+    fact_anchors: list[FactFeedAnchor],
+    reports: dict[str, BundleValidationReport],
+    *,
+    visibility: Literal["visible", "hidden"] = "visible",
+) -> None:
+    """Populate the machine-normalized `BI_Fact_Feed` tab (`tbl_Verified_KPIs` Excel Named Table).
+
+    Every `value_millions` and `yoy_pct` cell points via a live cross-sheet `=` formula to the
+    corresponding analyst-reviewed cell on `Financials`, `Segments`, `Cash Flow`, or `Guidance`.
+    """
+    ws.views.sheetView[0].showGridLines = True
+    ws.freeze_panes = "A2"
+    if visibility == "hidden":
+        ws.sheet_state = "hidden"
+
+    for col_idx, header in enumerate(BI_FEED_HEADERS, start=1):
+        c = ws.cell(row=1, column=col_idx, value=header)
+        c.font = FONT_HEADER
+        c.fill = FILL_HEADER
+        c.alignment = Alignment(
+            horizontal="right" if col_idx in (7, 9, 11, 12) else "left",
+            vertical="center",
+        )
+    ws.row_dimensions[1].height = 22
+
+    check_status_by_ticker: dict[str, dict[str, str]] = {}
+    for tkr, rep in reports.items():
+        check_status_by_ticker[tkr.upper()] = {chk.check_id: chk.status for chk in rep.checks}
+
+    unit_fmt_lookup: dict[BiUnitCode, str] = {
+        "USD_M": FMT_CURRENCY_DEC,
+        "PCT": FMT_PERCENT,
+        "USD_PER_SHARE": FMT_EPS,
+        "SHARES_M": FMT_SHARES_MILLIONS_DEC,
+        "COUNT": FMT_SHARES,
+    }
+    state_fills: dict[BiAuditState, PatternFill] = {
+        "PASS": FILL_PASS,
+        "DERIVED": FILL_DERIVED,
+        "EXPLAINED": FILL_VARIANCE,
+        "FAIL": FILL_FAIL,
+    }
+
+    seen_keys: set[tuple[str, str, str]] = set()
+    row = 2
+    for anchor in fact_anchors:
+        tkr = anchor.ticker.upper()
+        metric_id = anchor.metric_id
+        pk = (tkr, anchor.period_scope, metric_id)
+        suffix = 2
+        while pk in seen_keys:
+            metric_id = f"{anchor.metric_id}_{suffix}"
+            pk = (tkr, anchor.period_scope, metric_id)
+            suffix += 1
+        seen_keys.add(pk)
+
+        chk_map = check_status_by_ticker.get(tkr, {})
+        resolved_state: BiAuditState = anchor.default_audit_state
+        if any(chk_map.get(cid) == "FAIL" for cid in anchor.check_ids):
+            resolved_state = "FAIL"
+        elif any(chk_map.get(cid) == "EXPLAINED_VARIANCE" for cid in anchor.check_ids):
+            resolved_state = "EXPLAINED"
+
+        val_ref = _sheet_cell_ref(anchor.statement_tab, anchor.value_coord)
+        if anchor.value_multiplier == 1000:
+            val_formula = f"={val_ref}*1000"
+        elif anchor.value_multiplier == 0.001:
+            val_formula = f"={val_ref}/1000"
+        else:
+            val_formula = f"={val_ref}"
+
+        yoy_formula = (
+            f"={_sheet_cell_ref(anchor.statement_tab, anchor.yoy_coord)}"
+            if anchor.yoy_coord
+            else None
+        )
+
+        num_conf, src_page, bbox_coords = _extract_provenance_meta(
+            anchor.primary_citation, anchor.context_citation
+        )
+        signoff = "QUARANTINED" if resolved_state == "FAIL" else "APPROVED"
+
+        ws.cell(row=row, column=1, value=tkr).font = FONT_LABEL_BOLD
+        ws.cell(row=row, column=2, value=anchor.period_end).font = FONT_LABEL
+        ws.cell(row=row, column=3, value=anchor.fiscal_label).font = FONT_LABEL
+        ws.cell(row=row, column=4, value=anchor.period_scope).font = FONT_LABEL
+        ws.cell(row=row, column=5, value=anchor.statement_tab).font = FONT_LABEL
+        ws.cell(row=row, column=6, value=metric_id).font = FONT_LABEL
+
+        _write_formula(
+            ws,
+            row,
+            7,
+            val_formula,
+            number_format=unit_fmt_lookup.get(anchor.unit, FMT_CURRENCY_DEC),
+        )
+        ws.cell(row=row, column=8, value=anchor.unit).font = FONT_LABEL
+        if yoy_formula is not None:
+            _write_formula(ws, row, 9, yoy_formula, number_format=FMT_PERCENT)
+
+        st_cell = ws.cell(row=row, column=10, value=resolved_state)
+        st_cell.font = FONT_LABEL_BOLD
+        st_cell.fill = state_fills.get(resolved_state, FILL_SUBTOTAL)
+
+        conf_cell = ws.cell(row=row, column=11, value=round(float(num_conf), 4) if num_conf is not None else None)
+        conf_cell.font = FONT_LABEL
+        if num_conf is not None:
+            conf_cell.number_format = "0.000"
+            conf_cell.alignment = Alignment(horizontal="right", vertical="center")
+
+        pg_cell = ws.cell(row=row, column=12, value=src_page)
+        pg_cell.font = FONT_LABEL
+        if src_page is not None:
+            pg_cell.number_format = "0"
+            pg_cell.alignment = Alignment(horizontal="right", vertical="center")
+
+        ws.cell(row=row, column=13, value=bbox_coords).font = FONT_MUTED
+
+        so_cell = ws.cell(row=row, column=14, value=signoff)
+        so_cell.font = FONT_LABEL_BOLD
+        so_cell.protection = Protection(locked=False)
+
+        for col_i in range(1, 15):
+            ws.cell(row=row, column=col_i).border = BORDER_GRID
+
+        row += 1
+
+    last_row = max(2, row - 1)
+    dv = DataValidation(
+        type="list",
+        formula1='"APPROVED,PENDING_REVIEW,REJECTED,QUARANTINED"',
+        allow_blank=False,
+    )
+    ws.add_data_validation(dv)
+    dv.add(f"N2:N{last_row}")
+
+    tbl = Table(displayName=BI_TABLE_NAME, ref=f"A1:N{last_row}")
+    tbl.tableStyleInfo = TableStyleInfo(
+        name="TableStyleMedium2",
+        showFirstColumn=False,
+        showLastColumn=False,
+        showRowStripes=True,
+        showColumnStripes=False,
+    )
+    ws.add_table(tbl)
+
+    col_widths = {
+        "A": 10,
+        "B": 13,
+        "C": 20,
+        "D": 15,
+        "E": 15,
+        "F": 40,
+        "G": 16,
+        "H": 15,
+        "I": 14,
+        "J": 13,
+        "K": 20,
+        "L": 13,
+        "M": 36,
+        "N": 18,
+    }
+    for col_l, width in col_widths.items():
+        ws.column_dimensions[col_l].width = width
+
+
 def build_issuer_workbook(
     bundle: DocumentExtractionBundle,
     report: BundleValidationReport,
+    *,
+    bi_feed_visibility: Literal["visible", "hidden"] = "visible",
 ) -> Workbook:
-    """Build an in-memory single-issuer institutional 5-tab `openpyxl.Workbook`."""
+    """Build an in-memory single-issuer institutional workbook (5 presentation tabs + `BI_Fact_Feed`)."""
     wb = Workbook()
     default_ws = wb.active
     assert default_ws is not None
@@ -2559,15 +3617,18 @@ def build_issuer_workbook(
     ws_cf = wb.create_sheet("Cash Flow")
     ws_guid = wb.create_sheet("Guidance")
     ws_notes = wb.create_sheet("Notes")
+    ws_bi = wb.create_sheet(BI_FEED_SHEET)
 
     bundles = [bundle]
     reports = {bundle.classification.ticker.upper(): report}
+    fact_anchors: list[FactFeedAnchor] = []
 
-    _populate_financials_sheet(default_ws, bundles, is_master=False)
-    _populate_segments_sheet(ws_seg, bundles, is_master=False)
-    _populate_cash_flow_sheet(ws_cf, bundles, is_master=False)
-    _populate_guidance_sheet(ws_guid, bundles, is_master=False)
+    _populate_financials_sheet(default_ws, bundles, is_master=False, fact_anchors=fact_anchors)
+    _populate_segments_sheet(ws_seg, bundles, is_master=False, fact_anchors=fact_anchors)
+    _populate_cash_flow_sheet(ws_cf, bundles, is_master=False, fact_anchors=fact_anchors)
+    _populate_guidance_sheet(ws_guid, bundles, is_master=False, fact_anchors=fact_anchors)
     _populate_notes_sheet(ws_notes, bundles, reports, is_master=False)
+    _populate_bi_fact_feed_sheet(ws_bi, fact_anchors, reports, visibility=bi_feed_visibility)
 
     assert tuple(wb.sheetnames) == REQUIRED_SHEETS
     return wb
@@ -2577,9 +3638,11 @@ def write_issuer_workbook(
     bundle: DocumentExtractionBundle,
     report: BundleValidationReport,
     output_path: Path,
+    *,
+    bi_feed_visibility: Literal["visible", "hidden"] = "visible",
 ) -> Path:
-    """Write a single-issuer institutional 5-tab workbook directly to `output_path`."""
-    wb = build_issuer_workbook(bundle, report)
+    """Write a single-issuer institutional workbook directly to `output_path`."""
+    wb = build_issuer_workbook(bundle, report, bi_feed_visibility=bi_feed_visibility)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(output_path)
     return output_path
@@ -2588,6 +3651,8 @@ def write_issuer_workbook(
 def build_master_comp_workbook(
     bundles: list[DocumentExtractionBundle],
     reports: dict[str, BundleValidationReport],
+    *,
+    bi_feed_visibility: Literal["visible", "hidden"] = "visible",
 ) -> Workbook:
     """Build an in-memory unified LP Portfolio Multi-Issuer Comparable Master `openpyxl.Workbook`."""
     wb = Workbook()
@@ -2598,12 +3663,15 @@ def build_master_comp_workbook(
     ws_cf = wb.create_sheet("Cash Flow")
     ws_guid = wb.create_sheet("Guidance")
     ws_notes = wb.create_sheet("Notes")
+    ws_bi = wb.create_sheet(BI_FEED_SHEET)
 
-    _populate_financials_sheet(default_ws, bundles, is_master=True)
-    _populate_segments_sheet(ws_seg, bundles, is_master=True)
-    _populate_cash_flow_sheet(ws_cf, bundles, is_master=True)
-    _populate_guidance_sheet(ws_guid, bundles, is_master=True)
+    fact_anchors: list[FactFeedAnchor] = []
+    _populate_financials_sheet(default_ws, bundles, is_master=True, fact_anchors=fact_anchors)
+    _populate_segments_sheet(ws_seg, bundles, is_master=True, fact_anchors=fact_anchors)
+    _populate_cash_flow_sheet(ws_cf, bundles, is_master=True, fact_anchors=fact_anchors)
+    _populate_guidance_sheet(ws_guid, bundles, is_master=True, fact_anchors=fact_anchors)
     _populate_notes_sheet(ws_notes, bundles, reports, is_master=True)
+    _populate_bi_fact_feed_sheet(ws_bi, fact_anchors, reports, visibility=bi_feed_visibility)
 
     assert tuple(wb.sheetnames) == REQUIRED_SHEETS
     return wb
@@ -2613,9 +3681,11 @@ def write_master_comp_workbook(
     bundles: list[DocumentExtractionBundle],
     reports: dict[str, BundleValidationReport],
     output_path: Path,
+    *,
+    bi_feed_visibility: Literal["visible", "hidden"] = "visible",
 ) -> Path:
     """Write the unified LP Portfolio Multi-Issuer Comparable Master workbook directly to `output_path`."""
-    wb = build_master_comp_workbook(bundles, reports)
+    wb = build_master_comp_workbook(bundles, reports, bi_feed_visibility=bi_feed_visibility)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(output_path)
     return output_path
