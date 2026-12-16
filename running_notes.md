@@ -46,3 +46,35 @@ flowchart TD
 4. **9M Segment Operating Income Bridge (`AAPL_SEG_OPINC_BRIDGE_9M`):** Nine-month segments sum to `$122,889M` vs. consolidated `$93,625M`; reconciled in Note 11 by `-$23,605M` R&D and `-$5,659M` other corporate expenses = **`-$29,264M`**.
 5. **Restricted Cash Bridge (`AAPL_CASH_RESTRICTED_BRIDGE`):** Cash Flow Statement ending cash (`$26,635M`) exceeds Balance Sheet unrestricted cash (`$25,565M`) by **`$1,070M`** of restricted cash per GAAP ASC 230.
 6. **Restricted Marketable Securities / Escrow (`AAPL_LIQUIDITY_RESTRICTED_SECURITIES`):** Gross cash + marketable securities (`$153,041M`) includes **`$14,100M`** held in EU State Aid escrow (Note 4 fn 2 / Note 6), yielding **`~$138,941M`** in true unrestricted liquidity.
+
+## 4-Way Benchmark Summary (41 Total Pages, 24-Check Baseline)
+- **Tier 0 — Basic PDF Text Extraction (`PyMuPDF`):**
+  - *What it gives you:* Raw text pulled straight out of the PDF in **0.11 seconds total** for `$0`.
+  - *Results:* Passed only **4/24** checks (failed 20). Breaks on multi-column tables, reversed year columns, and cross-page footnotes.
+  - *When to pick it:* Never for financial reporting—only useful as a baseline to prove why simple text scraping fails.
+- **Tier 1 — Lightweight AI Parser (`r-1-mini` + Standard Extract):**
+  - *What it gives you:* Smaller, lighter AI layout reader + structured data extraction.
+  - *Results:* **24/24 passed** | `87.39s` | `177.10` credits (`$0.43`/filing avg).
+  - *When to pick it:* High-volume, simpler documents where you want to minimize parse credits.
+- **Tier 2 — Flagship AI Parser (`r-1` + Standard Extract) *(Production Default)*:**
+  - *What it gives you:* Full-strength AI layout reader built for dense financial tables and footnotes + structured extraction.
+  - *Results:* **24/24 passed** | `86.26s` | `214.00` credits (`$0.41`/filing avg).
+  - *When to pick it:* **Best overall choice for production**—highest table/footnote resilience at the same speed and essentially the same cost as Tier 1.
+- **Tier 3 — Flagship AI Parser + Deep Agentic Extract (`r-1` + `deep_extract=True`):**
+  - *What it gives you:* Extra multi-step AI double-checking on dense pages.
+  - *Results:* **24/24 passed** | `166.60s` | `24.00` credits (run on only the **6 densest pages**—NOT all 41; full-document list cost is **2x higher** at `$0.82`/filing).
+  - *When to pick it:* Only as a targeted fallback for unusually messy pages where Tier 2 fails a check—overkill as a default (2x cost and ~2x latency for zero extra accuracy here).
+
+## Why Output Filenames Could Change (and Code Fix)
+- **Cause:** `_workbook_filename_for_bundle()` in `src/pipeline.py` previously only matched literal `Q1`/`Q2`/`Q3`/`Q4` tokens in the extracted period label. When a live API run returned `"Fourth Quarter 2024"` instead of `"Q4 2024"`, it fell back to `AMZN_Earnings.xlsx` instead of `AMZN_Q4_2024.xlsx`.
+- **Fix applied:** Normalized spelled-out ordinals (`FIRST/SECOND/THIRD/FOURTH QUARTER`, `1ST–4TH QUARTER`) to `Q1–Q4` (with fallback year from `period_end_date`) in `src/pipeline.py`, guaranteeing deterministic filenames across live runs.
+
+## `BI_Fact_Feed` Audit States (`PASS` / `DERIVED` / `EXPLAINED`)
+- **`PASS`:** Extracted literal backed by passing accounting checks.
+- **`DERIVED`:** Computed via Excel formula (e.g., FCF, margins).
+- **`EXPLAINED`:** KPI tied to an `EXPLAINED_VARIANCE` check (reconciled footnote/GAAP bridge).
+- **Row count vs. check count:** Multiple KPI rows can map to one check (e.g., all 5 Apple segment rows map to Note 11), so `BI_Fact_Feed` `EXPLAINED` rows > the 6 `Notes`-tab checks.
+
+## Confidence Scores
+- **Source:** Computed directly by Reducto V3 API (`granular_confidence.extract_confidence`, enabled via `numerical_confidence=True`) from internal parse + extraction probabilities.
+- **Role:** Triage signal for standalone cells (`49/523` scored cells `< 96%`, median `99.1%–99.3%`); exact accounting math overrides confidence on tied-out numbers.

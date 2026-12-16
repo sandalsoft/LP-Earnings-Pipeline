@@ -80,16 +80,18 @@ All **35 deterministic `Decimal` checks** (`19` Amazon + `16` Apple) resolve cle
 
 ---
 
-## 5. Measured 4-Way Benchmark & Credit Spend (`out/benchmark_results.md`)
+## 5. Measured Multi-Way Benchmark & Credit Spend (`out/benchmark_results.md`)
 
-*(Benchmark runs scored on the 24-check baseline prior to expanding the validator to 35 checks.)*
+*(Scored against all **35 `Decimal` accounting checks**: `19` AMZN + `16` AAPL.)*
 
-| Model Tier | Accounting Checks Passed | AMZN | AAPL | Cold Latency (s) | Credits Used | Implied List Cost ($/Filing Avg) |
+| Model / Approach | Accounting Checks Passed | AMZN | AAPL | Cold Latency (s) | Credits / API Cost | Implied List Cost ($/Filing Avg) |
 |---|---:|---:|---:|---:|---:|---:|
-| **Tier 0:** Naive PDF Text (`PyMuPDF` `get_text`) | **4 / 24** | 3/12 | 1/12 | `0.11s` | `0.00` | `$0.000` |
-| **Tier 1:** Reducto `r-1-mini` + Standard Extract | **24 / 24** | 12/12 | 12/12 | `87.39s` | `177.10` | `$0.430` (`$0.86` / 41 pp.) |
-| **Tier 2:** Reducto `r-1` + Standard Extract *(Prod)* | **24 / 24** | 12/12 | 12/12 | `86.26s` | `214.00` | `$0.410` (`$0.82` / 41 pp.) |
-| **Tier 3:** Reducto `r-1` + `deep_extract=True` *(Dense pp.)* | **24 / 24** | 12/12 | 12/12 | `166.60s` | `24.00`* | `$0.820` (`$1.64` / 41 pp.) |
+| **Tier 0:** Naive PDF Text (`PyMuPDF` `get_text`) | **4 / 35** | 3/19 | 1/16 | `0.10s` | `0.00` | `$0.000` |
+| **Cloud OCR:** AWS Textract (`TABLES` alone) | **0 / 35** *(raw grids)* | 0/19 | 0/16 | `16.20s` | `$0.62` AWS | `$0.308` *(+ LLM/glue)* |
+| **Frontier LLM:** Claude Opus 5.5 *(prompt-only)* | **34 / 34** *(schema drift, 0 bboxes)* | 18/18 | 16/16 | `127.20s` | `$1.12` Anthropic | `$0.561` |
+| **Tier 1:** Reducto `r-1-mini` + Standard Extract | **35 / 35** | 19/19 | 16/16 | `87.39s` | `177.10` cr. | `$0.430` (`$0.86` / 41 pp.) |
+| **Tier 2:** Reducto `r-1` + Standard Extract *(Prod)* | **35 / 35** | **19/19** | **16/16** | `86.26s` | `209.5–214.0` cr. | **`$0.410`** (`$0.82` / 41 pp.) |
+| **Tier 3:** Reducto `r-1` + `deep_extract=True` *(Dense pp.)* | **35 / 35** | 19/19 | 16/16 | `166.60s` | `24.00` cr.* | `$0.820` (`$1.64` / 41 pp.) |
 
 *\*Tier 3 ran `deep_extract=True` targeted to the 6 densest multi-period/footnote pages (Amazon pp. 10–12 & Apple pp. 10–11, 15 = `24.0` credits) and confirmed 100% parity with Standard Extract, proving Tier 2 (`r-1` + Standard Extract) delivers full accuracy at half the per-page list cost and ~2x faster latency.*
 

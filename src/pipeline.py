@@ -35,14 +35,28 @@ console = Console()
 def _workbook_filename_for_bundle(bundle: DocumentExtractionBundle) -> str:
     tkr = bundle.classification.ticker.upper()
     lbl = bundle.classification.primary_quarter_label.upper()
+    ordinal_map = {
+        "FIRST QUARTER": "Q1",
+        "1ST QUARTER": "Q1",
+        "SECOND QUARTER": "Q2",
+        "2ND QUARTER": "Q2",
+        "THIRD QUARTER": "Q3",
+        "3RD QUARTER": "Q3",
+        "FOURTH QUARTER": "Q4",
+        "4TH QUARTER": "Q4",
+    }
+    for phrase, short_q in ordinal_map.items():
+        if phrase in lbl:
+            lbl = lbl.replace(phrase, short_q)
+    yr = next((tok for tok in lbl.replace(",", " ").split() if tok.isdigit() and len(tok) == 4), None)
+    if yr is None:
+        yr = (bundle.classification.period_end_date or "2024")[:4]
     if "FISCAL" in lbl:
         for q in ("Q1", "Q2", "Q3", "Q4"):
             if q in lbl:
-                yr = next((tok for tok in lbl.split() if tok.isdigit() and len(tok) == 4), "2024")
                 return f"{tkr}_F{q}_{yr}.xlsx"
     for q in ("Q1", "Q2", "Q3", "Q4"):
         if q in lbl:
-            yr = next((tok for tok in lbl.split() if tok.isdigit() and len(tok) == 4), "2024")
             return f"{tkr}_{q}_{yr}.xlsx"
     return f"{tkr}_Earnings.xlsx"
 
